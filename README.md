@@ -45,8 +45,9 @@ the same report for scripts, and `--quick` skips the checks.
 
 ## Saving and opening
 
-Every change is saved as it happens, in a workspace folder: `NNDesigner` in
-your home folder, or `$NNDESIGNER_WORKSPACE`, or `--workspace <folder>`.
+Every change is saved as it happens. `--workspace <folder>` takes precedence
+over `$NNDESIGNER_WORKSPACE`. By default, the server reopens an existing
+`./nnd_workspace` and uses `~/NNDesigner` otherwise.
 Restart the server and your graphs, undo history and activity log are all
 still there.
 

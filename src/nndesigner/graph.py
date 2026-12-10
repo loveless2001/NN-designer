@@ -44,6 +44,30 @@ def check_id(node_id: str) -> None:
         raise GraphError(f"id {node_id!r} is reserved, pick another name")
 
 
+def _load_metadata(raw_meta: Any) -> dict:
+    if not isinstance(raw_meta, dict):
+        return {}
+    meta = copy.deepcopy(raw_meta)
+    if "papers" in meta:
+        papers = meta["papers"]
+        meta["papers"] = [
+            paper for paper in (papers if isinstance(papers, list) else [])
+            if isinstance(paper, dict) and isinstance(paper.get("title"), str) and isinstance(paper.get("url"), str)
+        ]
+    source = meta.get("source")
+    if isinstance(source, dict):
+        for key in ("template", "preset", "url"):
+            if source.get(key) is not None and not isinstance(source[key], str):
+                del source[key]
+    else:
+        meta.pop("source", None)
+    template = meta.get("template")
+    if not (isinstance(template, dict) and isinstance(template.get("id"), str)
+            and isinstance(template.get("options"), dict)):
+        meta.pop("template", None)
+    return meta
+
+
 @dataclass
 class Node:
     id: str
@@ -211,8 +235,7 @@ class Graph:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Graph":
-        meta = d.get("meta")
-        g = cls(name=str(d.get("name") or "untitled"), meta=copy.deepcopy(meta) if isinstance(meta, dict) else {})
+        g = cls(name=str(d.get("name") or "untitled"), meta=_load_metadata(d.get("meta")))
         for nd in d.get("nodes", []):
             g.add_node(Node.from_dict(nd))
         for ed in d.get("edges", []):

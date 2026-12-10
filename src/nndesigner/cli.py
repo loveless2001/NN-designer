@@ -9,11 +9,14 @@ from pathlib import Path
 
 
 def default_workspace() -> Path:
-    """Where graphs live unless --workspace says otherwise: $NNDESIGNER_WORKSPACE,
-    else an NNDesigner folder in the home directory, so the same graphs show up
-    whichever folder the server is started from."""
+    """Find the configured workspace, an existing legacy workspace, or the home default."""
     env = os.environ.get("NNDESIGNER_WORKSPACE")
-    return Path(env).expanduser() if env else Path.home() / "NNDesigner"
+    if env:
+        return Path(env).expanduser()
+    legacy = Path.cwd() / "nnd_workspace"
+    if (legacy / "graphs").is_dir():
+        return legacy
+    return Path.home() / "NNDesigner"
 
 
 def _load_source(source: str, preset: str | None):
@@ -40,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--workspace", help="folder for graphs and exports (default: $NNDESIGNER_WORKSPACE, "
-                                          "else NNDesigner in your home folder)")
+                                          "an existing ./nnd_workspace, or ~/NNDesigner)")
     serve.add_argument("--open", action="store_true", help="open the canvas in your browser")
 
     sub.add_parser("templates", help="list built-in templates")

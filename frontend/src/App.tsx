@@ -48,7 +48,8 @@ export default function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [flash, setFlash] = useState<Set<string>>(new Set());
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [modal, setModal] = useState<"new" | "import" | "export" | "block" | "rename" | null>(null);
+  const [modal, setModal] = useState<"new" | "import" | "export" | "block" | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{ id: string; name: string } | null>(null);
   const [fileDrag, setFileDrag] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const [follow, setFollow] = useState(true);
@@ -122,7 +123,10 @@ export default function App() {
           }
           if (ev.type === "renamed") {
             await refreshState();
-            if (ev.doc === docRef.current?.id && ev.new) setDoc(await api<Doc>(`/api/graphs/${ev.new}`));
+            if (ev.doc === docRef.current?.id && ev.new) {
+              const renamed = await api<Doc>(`/api/graphs/${ev.new}`);
+              setDoc((current) => (current?.id === ev.doc ? renamed : current));
+            }
             if (ev.author === "agent") toast("agent", `Agent renamed ${ev.doc} to ${ev.new}`);
             return;
           }
@@ -252,10 +256,10 @@ export default function App() {
   const restoreRef = useRef(restore);
   restoreRef.current = restore;
 
-  const renameGraph = async (name: string) => {
-    if (!doc) return false;
+  const renameGraph = async (id: string, name: string) => {
     try {
-      setDoc(await api<Doc>(`/api/graphs/${doc.id}/rename`, { name }));
+      const renamed = await api<Doc>(`/api/graphs/${id}/rename`, { name });
+      setDoc((current) => (current?.id === id ? renamed : current));
       await refreshState();
       return true;
     } catch (e) {
@@ -395,7 +399,7 @@ export default function App() {
           <Menu
             title="Graph actions"
             items={[
-              { label: "Rename…", run: () => setModal("rename") },
+              { label: "Rename…", run: () => setRenameTarget({ id: doc.id, name: doc.graph?.name ?? doc.id }) },
               { label: "Duplicate", run: duplicateGraph },
               { label: "Download design file", run: downloadGraph },
               { label: "Move to trash", run: deleteGraph, danger: true },
@@ -606,15 +610,15 @@ export default function App() {
       )}
       {modal === "export" && doc && <ExportModal doc={doc} onClose={() => setModal(null)} />}
       {modal === "block" && <NewBlockModal onCreate={newBlock} onClose={() => setModal(null)} />}
-      {modal === "rename" && doc && (
+      {renameTarget && (
         <PromptModal
-          title="Rename graph"
+          title={`Rename ${renameTarget.id}`}
           label="name"
-          initial={doc.graph?.name ?? doc.id}
+          initial={renameTarget.name}
           help="Also renames its file in the workspace."
           submit="Rename"
-          onSubmit={renameGraph}
-          onClose={() => setModal(null)}
+          onSubmit={(name) => renameGraph(renameTarget.id, name)}
+          onClose={() => setRenameTarget(null)}
         />
       )}
 
