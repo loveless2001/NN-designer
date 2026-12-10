@@ -1,9 +1,10 @@
 import { memo } from "react";
 import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
 
-/** The parts of a language model's stack that are not layers: the tokenizer
- * before the input, sampling and training after the logits. */
-export type Stage = "tokenizer" | "generate" | "train";
+/** The parts of a model's stack that are not layers: the tokenizer (or the
+ * pictures) before the input, sampling (or prediction) and training after the
+ * output. */
+export type Stage = "tokenizer" | "generate" | "train" | "data" | "predict";
 
 export type StageData = {
   stage: Stage;
@@ -15,7 +16,7 @@ export type StageData = {
 export type StageNodeType = Node<StageData, "stage">;
 
 function StageNodeView({ data, selected }: NodeProps<StageNodeType>) {
-  const top = data.stage !== "tokenizer";
+  const top = data.stage !== "tokenizer" && data.stage !== "data";
   return (
     <div className={`stage-card ${data.stage} ${selected ? "selected" : ""} ${data.tone ?? ""}`}>
       {top && <Handle type="target" position={Position.Top} isConnectable={false} />}

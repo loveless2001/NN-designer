@@ -24,14 +24,18 @@ const edgeTypes = { side: SideLabelEdge };
 type AnyNode = LayerNodeType | StageNodeType;
 const isStage = (id: string) => id.startsWith("@");
 
-/** The stack around a language model: drawn above its input and below its logits. */
+/** The stack around a model: a card above its input (tokenizer, pictures) and
+ * two below its output (generate or predict, and train), with edge labels. */
 export interface StageSpec {
   input: string;
   output: string;
-  tokenizer: StageData;
-  generate: StageData;
+  before: StageData;
+  predict: StageData;
   train: StageData;
+  labels: [string, string, string];
 }
+
+const cardOf = (s: StageSpec, stage: Stage) => [s.before, s.predict, s.train].find((c) => c.stage === stage);
 
 export interface CanvasProps {
   graph: Graph;
@@ -62,7 +66,7 @@ export function Canvas(props: CanvasProps) {
   // Stage cards move with the input/output layers; their text updates on its own (training ticks often).
   const stagesRef = useRef(stages);
   stagesRef.current = stages;
-  const stageKey = stages ? `${stages.input}|${stages.output}` : "";
+  const stageKey = stages ? `${stages.input}|${stages.output}|${stages.before.stage}` : "";
   const opOf = useCallback((id: string) => graph.nodes.find((n) => n.id === id)?.op ?? "", [graph]);
 
   // Rebuild the flow whenever the design changes.
@@ -85,10 +89,11 @@ export function Canvas(props: CanvasProps) {
         connectable: false,
         selected: id === selected,
       });
+      const [b, p, t] = [stages.before, stages.predict, stages.train].map((c) => `@${c.stage}`);
       extra.push(
-        stageNode("@tokenizer", stages.tokenizer, inp.x, inp.y - 128),
-        stageNode("@generate", stages.generate, out.x - NODE_W / 2 - 16, out.y + 140),
-        stageNode("@train", stages.train, out.x + NODE_W / 2 + 16, out.y + 140),
+        stageNode(b, stages.before, inp.x, inp.y - 128),
+        stageNode(p, stages.predict, out.x - NODE_W / 2 - 16, out.y + 140),
+        stageNode(t, stages.train, out.x + NODE_W / 2 + 16, out.y + 140),
       );
       const dashed = (id: string, source: string, target: string, label: string): Edge => ({
         id,
@@ -104,9 +109,9 @@ export function Canvas(props: CanvasProps) {
         style: { stroke: "#94a3b8", strokeWidth: 1.4, strokeDasharray: "5 4" },
       });
       extraEdges.push(
-        dashed("@e-tok", "@tokenizer", stages.input, "token ids"),
-        dashed("@e-gen", stages.output, "@generate", "logits"),
-        dashed("@e-train", stages.output, "@train", "logits vs next token"),
+        dashed("@e-before", b, stages.input, stages.labels[0]),
+        dashed("@e-predict", stages.output, p, stages.labels[1]),
+        dashed("@e-train", stages.output, t, stages.labels[2]),
       );
     }
     setNodes([
@@ -172,7 +177,7 @@ export function Canvas(props: CanvasProps) {
 
   useEffect(() => {
     if (!stages) return;
-    setNodes((ns) => ns.map((n) => (n.type === "stage" ? { ...n, data: stages[n.data.stage] } : n)));
+    setNodes((ns) => ns.map((n) => (n.type === "stage" ? { ...n, data: cardOf(stages, n.data.stage) ?? n.data } : n)));
   }, [stages, setNodes]);
 
   // The info card: opened by a click on a node, never by a drag.
@@ -186,7 +191,7 @@ export function Canvas(props: CanvasProps) {
   const infoContent = (() => {
     if (!infoId) return null;
     if (isStage(infoId)) {
-      return props.stack?.lm && stages ? (
+      return (props.stack?.lm || props.stack?.image) && stages ? (
         <StageInfo stage={infoId.slice(1) as Stage} docId={props.docId} stack={props.stack} run={props.run ?? null} />
       ) : null;
     }

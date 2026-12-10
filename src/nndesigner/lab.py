@@ -33,6 +33,7 @@ from safetensors import SafetensorError, safe_open
 
 from .datasets import BUILTINS, Datasets, DatasetError
 from .graph import Graph
+from .images import ImageDataError
 from .ops import human_count
 from .shapes import Inference, infer
 from .store import Document, EditError, Workspace
@@ -181,6 +182,8 @@ class Run:
     params: int = 0
     tokenizer: str = ""
     tokens_per_sec: float = 0.0
+    kind: str = "text"  # text (a language model) or image (a classifier)
+    images_per_sec: float = 0.0
     started: float = field(default_factory=time.time)
     ended: float | None = None
     history: list[dict] = field(default_factory=list)
@@ -198,11 +201,13 @@ class Run:
     def summary(self, history: bool = True) -> dict:
         last = self.history[-1] if self.history else {}
         val = next((p["val_loss"] for p in reversed(self.history) if "val_loss" in p), None)
-        d = {"id": self.id, "doc": self.doc_id, "status": self.status, "step": self.step,
+        acc = next((p["val_acc"] for p in reversed(self.history) if "val_acc" in p), None)
+        d = {"id": self.id, "doc": self.doc_id, "kind": self.kind, "status": self.status, "step": self.step,
              "steps": self.config["steps"], "dataset": self.config["dataset"], "config": self.config,
              "loss": last.get("loss"), "val_loss": val, "lr": last.get("lr"), "message": self.message,
              "error": self.error, "device": self.device, "params": self.params, "tokenizer": self.tokenizer,
-             "tokens_per_sec": round(self.tokens_per_sec), "elapsed": round((self.ended or time.time()) - self.started, 1),
+             "tokens_per_sec": round(self.tokens_per_sec), "images_per_sec": round(self.images_per_sec),
+             "accuracy": acc, "elapsed": round((self.ended or time.time()) - self.started, 1),
              "sample": self.samples[-1] if self.samples else None}
         if history:
             d["history"] = _thin(self.history, MAX_HISTORY_POINTS)
@@ -515,7 +520,8 @@ class Lab:
             self._runs += 1
             run = Run(self._runs, doc.id, cfg, author)
             self.run = run
-            run.thread = threading.Thread(target=self._train, args=(run, graph, inference, lm, fresh),
+            run.thread = threading.Thread(target=self._train,
+                                          args=(run, lambda: self._train_inner(run, graph, inference, lm, fresh)),
                                           name=f"train-{doc.id}", daemon=True)
             run.thread.start()
             return run
@@ -539,10 +545,10 @@ class Lab:
         run._sent = len(run.history)
         self.ws._emit({"type": "training", "doc": run.doc_id, "run": {**run.summary(history=False), "points": new}})
 
-    def _train(self, run: Run, graph: Graph, inference: Inference, lm: LMInfo, fresh: bool) -> None:
+    def _train(self, run: Run, inner) -> None:
         try:
-            self._train_inner(run, graph, inference, lm, fresh)
-        except (LabError, TokenizerError, DatasetError, EditError) as e:
+            inner()
+        except (LabError, TokenizerError, DatasetError, ImageDataError, EditError) as e:
             error = str(e)
         except Exception as e:  # PyTorch errors (out of memory, shape bugs): report, don't crash the server
             error = f"{type(e).__name__}: {e}"
@@ -730,7 +736,7 @@ class Lab:
                 run.message = f"saved weights after {done_before + run.step:,} steps"
 
     # ----- generation ----------------------------------------------------
-    def _model_for(self, doc: Document, tokenizer: dict) -> tuple[Any, dict | None, str]:
+    def _model_for(self, doc: Document, tokenizer: dict | None) -> tuple[Any, dict | None, str]:
         from .compile import GraphModule
         meta = self.weights_meta(doc.id)
         fp = fingerprint(doc.graph)
@@ -746,7 +752,7 @@ class Lab:
         unusable = self._unusable(doc.id) if meta is not None else None
         if unusable:
             note, meta = f"{unusable}; until then generation uses random weights", None
-        elif meta is not None and meta.get("tokenizer") != tokenizer:
+        elif tokenizer is not None and meta is not None and meta.get("tokenizer") != tokenizer:
             note = "the tokenizer changed since training, so generation is using random weights"
             meta = None
         state = self._load_state(doc.id) if meta is not None else None
@@ -1172,7 +1178,8 @@ def _weights_summary(meta: dict | None, fp: str | None = None, tokenizer: dict |
                      unusable: str | None = None) -> dict | None:
     if not meta:
         return None
-    keys = ("steps", "dataset", "loss", "val_loss", "block_size", "params", "saved", "history", "runs")
+    keys = ("steps", "dataset", "loss", "val_loss", "val_acc", "classes", "block_size", "params", "saved",
+            "history", "runs")
     out = {k: meta.get(k) for k in keys}
     if fp is not None:
         out["matches_graph"] = meta.get("fingerprint") == fp
@@ -1227,5 +1234,6 @@ def get_lab(ws: Workspace) -> Lab:
     with ws.lock:
         lab = getattr(ws, "_lab", None)
         if lab is None:
-            lab = ws._lab = Lab(ws)
+            from .vision import ImageLab
+            lab = ws._lab = ImageLab(ws)
         return lab

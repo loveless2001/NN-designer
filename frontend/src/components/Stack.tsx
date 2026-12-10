@@ -16,6 +16,7 @@ import type {
 import type { Stage } from "./StageNode";
 import { Modal } from "./Panels";
 import { changedPasses, LoopPasses, type Passes } from "./LoopPasses";
+import { AccuracyChart, DataPanel, ImageDatasetSelect, PredictPanel } from "./Vision";
 
 /** Saved weights that this model will actually start from. */
 export function usableWeights(w: WeightsInfo | null | undefined): w is WeightsInfo {
@@ -46,17 +47,22 @@ export function StackPanel(props: {
   onError: (m: string) => void;
   onInfo: (m: string) => void;
 }) {
-  const { tab, onTab } = props;
+  const { tab, onTab, stack } = props;
+  const tabs: [Stage, string][] = stack.image
+    ? [
+        ["data", "Data"],
+        ["train", "Train"],
+        ["predict", "Predict"],
+      ]
+    : [
+        ["tokenizer", "Tokenizer"],
+        ["train", "Train"],
+        ["generate", "Generate"],
+      ];
   return (
     <div className="stack-panel">
       <div className="tabs" role="tablist">
-        {(
-          [
-            ["tokenizer", "Tokenizer"],
-            ["train", "Train"],
-            ["generate", "Generate"],
-          ] as const
-        ).map(([t, label]) => (
+        {tabs.map(([t, label]) => (
           <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => onTab(t)}>
             {label}
           </button>
@@ -65,12 +71,15 @@ export function StackPanel(props: {
       {tab === "tokenizer" && <TokenizerPanel {...props} />}
       {tab === "train" && <TrainPanel {...props} />}
       {tab === "generate" && <GeneratePanel {...props} />}
+      {tab === "data" && <DataPanel stack={stack} onError={props.onError} />}
+      {tab === "predict" && <PredictPanel doc={props.doc} stack={stack} onError={props.onError} />}
     </div>
   );
 }
 
 /** A short "this is a language model" card for the graph inspector. */
 export function StackSummary({ stack, run, onOpen }: { stack: StackInfo; run: RunInfo | null; onOpen: (s: Stage) => void }) {
+  if (stack.image) return <ImageSummary stack={stack} run={run} onOpen={onOpen} />;
   if (!stack.lm) return null;
   const w = stack.weights;
   const t = stack.tokenizer;
@@ -98,6 +107,40 @@ export function StackSummary({ stack, run, onOpen }: { stack: StackInfo; run: Ru
         <button onClick={() => onOpen("generate")}>
           <b>Generate</b>
           <span>sample text, see the softmax</span>
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function ImageSummary({ stack, run, onOpen }: { stack: StackInfo; run: RunInfo | null; onOpen: (s: Stage) => void }) {
+  const w = stack.weights;
+  const img = stack.image!;
+  return (
+    <section className="stack-summary">
+      <h3>Image classifier</h3>
+      <p className="muted small">
+        Pictures [B, {img.shape.join(", ")}] → this graph → {fullCount(img.classes)} class scores → softmax → the
+        likeliest class.
+      </p>
+      <div className="stack-links">
+        <button onClick={() => onOpen("data")}>
+          <b>Data</b>
+          <span>{String(stack.weights?.dataset ?? stack.training?.dataset ?? "")} · see the pictures</span>
+        </button>
+        <button onClick={() => onOpen("train")}>
+          <b>Train</b>
+          <span>
+            {runActive(run) && run!.doc === stack.doc
+              ? `step ${run!.step}/${run!.steps}`
+              : usableWeights(w)
+                ? `${fullCount(w.steps)} steps on ${w.dataset}${w.val_acc != null ? ` · ${(w.val_acc * 100).toFixed(1)}%` : ""}`
+                : "untrained"}
+          </span>
+        </button>
+        <button onClick={() => onOpen("predict")}>
+          <b>Predict</b>
+          <span>mistakes, mix-ups, draw your own</span>
         </button>
       </div>
     </section>
@@ -297,6 +340,8 @@ function TrainPanel({ doc, stack, run, onStack, onRun, onError }: Parameters<typ
   const active = runActive(mine);
   const w = stack.weights;
   const ds = datasets.find((d) => d.name === settings.dataset);
+  const image = Boolean(stack.image);
+  const ids = stack.image_datasets?.find((d) => d.name === settings.dataset);
 
   const send = async (fresh: boolean) => {
     const body: Record<string, unknown> = {};
@@ -329,6 +374,7 @@ function TrainPanel({ doc, stack, run, onStack, onRun, onError }: Parameters<typ
     return w?.history ?? [];
   }, [mine, w]);
 
+  const has = (k: string) => k in stack.defaults;
   const input = (k: string) => (
     <label key={k} className="field">
       <span className="field-name">{LABELS[k] ?? k}</span>
@@ -344,33 +390,61 @@ function TrainPanel({ doc, stack, run, onStack, onRun, onError }: Parameters<typ
 
   return (
     <div className="stack-body">
-      <p className="lead">
-        The model reads text and learns to predict each next token. The loss is the cross-entropy of those predictions;
-        AdamW nudges every weight to lower it.
-      </p>
+      {image ? (
+        <p className="lead">
+          The model sees a batch of pictures and scores every class. The loss is the cross-entropy between those scores
+          and the true labels; AdamW nudges every weight to lower it.
+        </p>
+      ) : (
+        <p className="lead">
+          The model reads text and learns to predict each next token. The loss is the cross-entropy of those
+          predictions; AdamW nudges every weight to lower it.
+        </p>
+      )}
       {stack.busy && <div className="callout info">Training is running on {stack.busy}; one run at a time.</div>}
 
-      <label className="field">
-        <span className="field-name">dataset</span>
-        <DatasetSelect
-          datasets={datasets}
-          value={settings.dataset}
-          onChange={(v) => setSettings({ ...settings, dataset: v })}
-        />
-        {ds && <span className="field-doc">{ds.description}</span>}
-      </label>
-      <button className="btn link-btn" onClick={() => setAdding(true)}>
-        + Add your own text
-      </button>
-      {ds && <pre className="preview">{ds.preview.slice(0, 160)}</pre>}
+      {image ? (
+        <label className="field">
+          <span className="field-name">dataset</span>
+          <ImageDatasetSelect
+            datasets={stack.image_datasets ?? []}
+            value={settings.dataset}
+            disabled={active}
+            onChange={(v) => setSettings({ ...settings, dataset: v })}
+          />
+          {ids && (
+            <span className="field-doc">
+              {ids.description}
+              {!ids.available && ` Downloads ${Math.round(ids.download / 1e6)} MB when training starts.`}
+            </span>
+          )}
+          {ids?.note && <span className="field-doc">{ids.note[0].toUpperCase() + ids.note.slice(1)}.</span>}
+        </label>
+      ) : (
+        <>
+          <label className="field">
+            <span className="field-name">dataset</span>
+            <DatasetSelect
+              datasets={datasets}
+              value={settings.dataset}
+              onChange={(v) => setSettings({ ...settings, dataset: v })}
+            />
+            {ds && <span className="field-doc">{ds.description}</span>}
+          </label>
+          <button className="btn link-btn" onClick={() => setAdding(true)}>
+            + Add your own text
+          </button>
+          {ds && <pre className="preview">{ds.preview.slice(0, 160)}</pre>}
+        </>
+      )}
 
-      {MAIN_SETTINGS.map(input)}
+      {MAIN_SETTINGS.filter(has).map(input)}
       <button className="btn link-btn" onClick={() => setMore(!more)} aria-expanded={more}>
         {more ? "▾" : "▸"} More settings
       </button>
       {more && (
         <>
-          {MORE_SETTINGS.map(input)}
+          {MORE_SETTINGS.filter(has).map(input)}
           <label className="field">
             <span className="field-name">device</span>
             <select
@@ -406,7 +480,8 @@ function TrainPanel({ doc, stack, run, onStack, onRun, onError }: Parameters<typ
       </div>
 
       {mine && <RunStatus run={mine} />}
-      {points.length > 1 && <LossChart points={points} />}
+      {points.length > 1 && <LossChart points={points} image={image} />}
+      {image && points.length > 1 && <AccuracyChart points={points} />}
       {mine?.sample && (
         <div className="sample">
           <div className="muted small">Sample at step {fullCount(mine.sample.step)}</div>
@@ -420,7 +495,12 @@ function TrainPanel({ doc, stack, run, onStack, onRun, onError }: Parameters<typ
         {w ? (
           <>
             Saved weights: <b>{fullCount(w.steps)} steps</b> on {w.dataset}
-            {w.val_loss != null && <>, validation loss {w.val_loss.toFixed(3)}</>}.
+            {w.val_acc != null ? (
+              <>, {(w.val_acc * 100).toFixed(1)}% of validation pictures right</>
+            ) : (
+              w.val_loss != null && <>, validation loss {w.val_loss.toFixed(3)}</>
+            )}
+            .
             {w.unusable && <div className="callout info">{sentence(w.unusable)}</div>}
             {!w.unusable && w.matches_tokenizer === false && (
               <div className="callout info">The tokenizer changed. Training starts from random weights.</div>
@@ -465,6 +545,8 @@ function RunStatus({ run }: { run: RunInfo }) {
           step {fullCount(run.step)} / {fullCount(run.steps)}
         </span>
         {run.tokens_per_sec > 0 && <span className="muted">{humanCount(run.tokens_per_sec)} tokens/s · {run.device}</span>}
+        {run.images_per_sec > 0 && <span className="muted">{humanCount(run.images_per_sec)} images/s · {run.device}</span>}
+        {run.accuracy != null && <span>{(run.accuracy * 100).toFixed(1)}% right</span>}
       </div>
       <div className="bar" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
         <span style={{ width: `${pct}%` }} />
@@ -477,7 +559,7 @@ function RunStatus({ run }: { run: RunInfo }) {
 
 /** Training and validation loss per step: two lines, a legend with the latest
  * values, and a crosshair that reads out both at any step. */
-export function LossChart({ points }: { points: TrainPoint[] }) {
+export function LossChart({ points, image }: { points: TrainPoint[]; image?: boolean }) {
   const wrap = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(290);
   const [hover, setHover] = useState<number | null>(null);
@@ -575,8 +657,8 @@ export function LossChart({ points }: { points: TrainPoint[] }) {
         </div>
       )}
       <p className="muted small chart-note">
-        Lower is better. Validation is text the model never trains on: if it rises while training falls, the model is
-        memorizing.
+        Lower is better. Validation is {image ? "pictures" : "text"} the model never trains on: if it rises while
+        training falls, the model is memorizing.
       </p>
     </figure>
   );

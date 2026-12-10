@@ -7,6 +7,10 @@ on the same workspace you are looking at.
 Language models get their whole stack, not just the layers: text goes through
 a tokenizer into the graph, its logits go through softmax and sampling back to
 text, and the same graph trains on your CPU or GPU with its loss drawn live.
+Image classifiers train too, on digits and shapes drawn locally or on MNIST,
+Fashion-MNIST and CIFAR-10. You can then see the model's mistakes, which
+classes it mixes up, what each layer responds to, and its guess for a digit
+you draw.
 
 One local process serves both: the canvas at `http://127.0.0.1:8765/` and the
 MCP endpoint at `http://127.0.0.1:8765/mcp`. Edits from either side show up in
@@ -126,8 +130,11 @@ with a reason. Opening a design file never runs code from it.
 - **Agent edits** arrive live: the agent's changes glow, a note says what it
   did, and the activity panel marks each change as yours or the agent's.
   "Follow agent" switches to graphs the agent creates or opens.
-- **Run** builds the model in PyTorch and passes random inputs through it;
-  **Export code** gives a standalone PyTorch file. Ctrl+Z / Ctrl+Y undo and
+- **Run** builds the model in PyTorch and passes random inputs through it,
+  checking that every layer, inside blocks too, outputs the shape and type
+  the canvas shows. The canvas works shapes out with its own rules, so this
+  catches a rule that disagrees with PyTorch. **Export code** gives a
+  standalone PyTorch file. Ctrl+Z / Ctrl+Y undo and
   redo, Delete removes the selection, Tidy re-lays-out the graph.
 - Architectures that are not mapped to editable layers (BERT, for example)
   open as a read-only module tree.
@@ -205,6 +212,51 @@ sent to outlined, and bars on top for each expert's share of the tokens. It
 names the busiest expert and any expert that got no tokens, the sign of a
 router that has collapsed.
 
+## Image classifiers: pictures to predictions
+
+A graph is an image classifier when it takes one float input of pictures
+`[B, C, H, W]` (or `[B, features]`, flattened) and returns one score per
+class `[B, classes]`, like the `mlp`, `lenet5`, `cnn` and `resnet` templates.
+The canvas draws an **Images** card above the input, and **Softmax ·
+prediction** and **Cross-entropy · AdamW** cards below the scores. The side
+panel gets three tabs:
+
+- **Data.** Eight pictures of each class, how many there are, and how they
+  reach the model: pixels scaled to 0–1, normalized to mean 0 and standard
+  deviation 1. Any dataset fits any classifier: gray pictures are repeated
+  over 3 channels for a color model (or color ones turned gray), resized to
+  its input, and flattened for an MLP; the panel says which.
+- **Train.** Cross-entropy against the true labels, AdamW, warmup and cosine
+  decay, as for language models. Loss and accuracy are drawn as it runs.
+  Accuracy is checked on 2,000 validation pictures the model never trains on.
+- **Predict.** Accuracy, the validation pictures the model got wrong (the
+  surest mistakes first), and a confusion matrix of which classes it mixes
+  up. Click a picture to see the probability of every class, or draw one on
+  the pad.
+
+Click a layer to see its **feature maps** for the chosen picture: one small
+image per channel (brighter means a larger value), or a row of values for a
+flat layer. A first `Conv2d` also shows its learned filters, as gray-scale
+weights or tiny color pictures. Inside a block, each call of the block gets
+its own maps.
+
+Datasets:
+
+| Name | Pictures | Classes | Source |
+|---|---|---|---|
+| `digits` | 12,000 + 2,000, 28×28 gray | 0–9 | Drawn here: handwriting-style strokes with random slant, size, thickness and wobble |
+| `shapes` | 10,000 + 2,000, 32×32 color | circle, ring, triangle, square, hexagon, star, cross, crescent, half disc, bar | Drawn here, in random colors, sizes and angles |
+| `mnist` | 60,000 + 10,000, 28×28 gray | 0–9 | Downloads 12 MB once |
+| `fashion-mnist` | 60,000 + 10,000, 28×28 gray | 10 kinds of clothing | Downloads 31 MB once |
+| `cifar10` | 50,000 + 10,000, 32×32 color | airplane, car, bird... | Downloads 170 MB once |
+
+Downloads go to `~/.cache/nndesigner/datasets` (or `$NNDESIGNER_DATA`) and are
+read as raw bytes (MNIST's IDX files, CIFAR-10's binary version), never
+unpickled. On a laptop CPU, LeNet-5 with ReLU learns `digits` to 98% in 600
+steps (13 s) and an MLP to 97%. On `shapes` the VGG-style `cnn` reaches 87%
+in 500 steps, mostly mixing up circles and hexagons, while an MLP stays near
+37%: a fair demonstration of what convolutions are for.
+
 ## MCP tools
 
 | Tool | What it does |
@@ -217,14 +269,17 @@ router that has collapsed.
 | `add_layer`, `connect`, `remove`, `set_params`, `create_block` | Edit; each edit returns the new shapes and any errors |
 | `resize_model` | Rebuild a template-based or imported model at another size |
 | `history` | Change log (who changed what), undo, redo |
-| `test_forward` | Build the real PyTorch model and run random inputs through it |
+| `test_forward` | Build the real PyTorch model, run random inputs through it, and check every layer's output against its predicted shape |
 | `export_code` | Standalone, readable PyTorch file |
 | `set_tokenizer`, `tokenize` | Choose the tokenizer (byte, char, bpe, huggingface) and see how it splits text |
-| `list_datasets`, `add_dataset` | Built-in datasets, or add text (inline or from an absolute path) |
-| `train` | Start, check or stop training; can wait for it and report loss, speed and a sample |
+| `list_datasets`, `add_dataset` | Text and picture datasets, or add text (inline or from an absolute path) |
+| `train` | Start, check or stop training; can wait for it and report loss, speed, and a sample or the accuracy |
 | `generate` | Sample text, with each token's probability and the alternatives it beat; `passes` runs loops more or fewer times |
 | `attention` | Run a prompt and report where each layer's heads look (per pass of a loop), and what each head tends to do |
 | `routing` | Run a prompt through a mixture of experts and report each expert's share of the tokens and where each token went |
+| `evaluate` | An image classifier's accuracy, per class, the confusion matrix and its surest mistakes |
+| `classify` | One validation picture (drawn in characters), its true class and the model's probabilities |
+| `feature_maps` | What a layer outputs for a picture: each channel's strength, or the values of a flat layer |
 
 Edits are atomic (a failed edit changes nothing) and recorded with their
 author, so the canvas can show which changes the agent made. Unknown or
@@ -258,6 +313,12 @@ att = g.attention("37+45=")["weights"]     # tensor [layers, heads, query, key]
 g.generate("37+45=", 4, passes={"core": 8})   # a looped model, run 8 times per token
 g.routing("37+45=")["probs"]               # a mixture of experts: tensor [layers, tokens, experts]
 model = g.module()                         # the trained model, to use in your own code
+
+c = app.create("reader", "lenet5", activation="ReLU", pooling="MaxPool2d")
+c.train(dataset="digits", steps=600)       # an image classifier
+c.evaluate()["confusion"]                  # tensor [true class, predicted]
+c.classify(pixels=my_28x28_tensor)         # its guess for your own picture, values 0-1
+c.feature_maps("c1", index=0)["calls"][0]["maps"]   # tensor [channels, H, W]
 g.show()                                   # switch the canvas to this graph
 ```
 
@@ -319,7 +380,9 @@ src/nndesigner/
   service.py    operations shared by the MCP tools and the canvas API
   tokenizer.py  byte, char, BPE and Hugging Face tokenizers
   datasets.py   built-in generated datasets and your own text
+  images.py     picture datasets: drawn here or downloaded; fitting them to an input
   lab.py        training loop, weights, generation (softmax + sampling)
+  vision.py     image classifiers: training, predictions, mix-ups, feature maps
   mcp_server.py MCP tools
   api.py        Python API: load, template, Design (no app needed)
   client.py     Python client for a running app (nndesigner.connect)

@@ -76,7 +76,9 @@ def test_mcp_tool_flow(tmp_path):
             await call("add_layer", op="Linear", inputs=["img"])
         await call("add_layer", op="Flatten", inputs=["conv2d1"], id="flat")
         await call("add_layer", op="Linear", params={"out_features": 10}, inputs=["flat"], id="head")
-        assert "output shape(s): (2, 10)" in await call("test_forward")
+        ran = await call("test_forward")
+        assert "output shape(s): (2, 10)" in ran
+        assert "shape check: all 4 layers output the shapes the designer predicted" in ran
         assert "saved to" in await call("export_code", save=True)
         assert "agent: add Linear head" in await call("history")
 

@@ -14,7 +14,7 @@ import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import service, summary
+from . import images, service, summary
 from .graph import Graph
 from .hub import import_from_hub
 from .lab import get_lab
@@ -52,6 +52,14 @@ dataset (built-in: addition, reverse, sort, sentences; or add_dataset), and
 generate samples text while showing the softmax probabilities of each token.
 Templates build attention from basic layers (q/k/v projections, SplitHeads,
 RoPE, MatMul scores, CausalMask, Softmax, MergeHeads) so every step is visible.
+
+Image classifiers (float image input [B, C, H, W] or flat [B, features] ->
+scores [B, classes]; templates mlp, lenet5, cnn, resnet) train the same way
+with train(dataset=...): digits and shapes are drawn locally; mnist,
+fashion-mnist and cifar10 download once. Any dataset fits any classifier: the
+pictures are converted to its channels and size. Then evaluate reports
+accuracy and the mix-ups, classify shows one picture and the model's guess,
+and feature_maps shows what a layer (a Conv2d, a ReLU...) responds to.
 """
 
 
@@ -278,12 +286,21 @@ def create_server(ws: Workspace) -> MCPServer:
     def test_forward(graph: str | None = None, batch_size: int = 2, seq_len: int = 8) -> str:
         """Build the graph as a real PyTorch model and run random inputs
         through it ('B' = batch_size, 'T' = seq_len). Confirms the design
-        runs and reports output shapes, parameter count and timing."""
+        runs and reports output shapes, parameter count and timing, and
+        checks every layer's real output against the shape the designer
+        predicted for it."""
         doc = ws.get(graph)
         r = service.run_forward(doc, batch_size, seq_len)
+        if r["mismatches"]:
+            shapes = (f"shape check: {len(r['mismatches'])} layer(s) of {r['checked']} differ from the predicted "
+                      "shapes, so the designer shows wrong shapes for them (a bug in its shape rules):\n"
+                      + "\n".join(f"  - {m['text']}" for m in r["mismatches"]))
+        else:
+            shapes = f"shape check: all {r['checked']} layers output the shapes the designer predicted"
         return (f"ran {doc.id} on input {', '.join(str(tuple(i)) for i in r['inputs'])} in {r['ms']:.1f} ms\n"
                 f"output shape(s): {', '.join(str(tuple(o)) for o in r['outputs'])}\n"
-                f"parameters: {format_number(r['params'])} (designer counted {format_number(r['designer_params'])})")
+                f"parameters: {format_number(r['params'])} (designer counted {format_number(r['designer_params'])})\n"
+                + shapes)
 
     @tool
     def export_code(graph: str | None = None, save: bool = False) -> str:
@@ -306,6 +323,11 @@ def _run_text(r: dict) -> str:
     lines = [f"{r['status']}: {r['doc']} on {r['dataset']}, step {r['step']}/{r['steps']}"
              + (f", loss {r['loss']:.3f}" if r.get("loss") is not None else "")
              + (f", validation loss {r['val_loss']:.3f}" if r.get("val_loss") is not None else "")]
+    if r.get("accuracy") is not None:
+        lines.append(f"validation accuracy {r['accuracy'] * 100:.1f}%")
+    if r.get("images_per_sec"):
+        lines.append(f"{r['images_per_sec']:,} images/s on {r['device']}, {r['elapsed']}s elapsed, "
+                     f"{human_count(r['params'])} parameters")
     if r.get("tokens_per_sec"):
         lines.append(f"{r['tokens_per_sec']:,} tokens/s on {r['device']}, {r['elapsed']}s elapsed, "
                      f"{human_count(r['params'])} parameters, tokenizer {r['tokenizer']}")
@@ -357,10 +379,18 @@ def _add_lab_tools(ws: Workspace, tool) -> None:
 
     @tool
     def list_datasets() -> str:
-        """Datasets you can train on: built-in generated ones and any you added."""
-        rows = [f"{d['name']}{' (built-in)' if d['builtin'] else ''}: {d['chars']:,} characters, "
-                f"{d['distinct_chars']} distinct. {d['description']} Try the prompt {d['prompt']!r}."
-                for d in lab.datasets.list()]
+        """Datasets you can train on: text for language models (built-in ones
+        and any you added) and pictures for image classifiers."""
+        rows = ["text, for language models:"]
+        rows += [f"  {d['name']}{' (built-in)' if d['builtin'] else ''}: {d['chars']:,} characters, "
+                 f"{d['distinct_chars']} distinct. {d['description']} Try the prompt {d['prompt']!r}."
+                 for d in lab.datasets.list()]
+        rows.append("images, for classifiers:")
+        for d in images.listing():
+            where = ("drawn here" if d["builtin"] else "downloaded" if d["available"]
+                     else f"downloads {d['download'] / 1e6:.0f} MB the first time")
+            rows.append(f"  {d['name']} ({where}): {d['train']:,} training + {d['val']:,} validation images, "
+                        f"{d['kind']}, {len(d['classes'])} classes ({', '.join(d['classes'])}). {d['description']}")
         return "\n".join(rows)
 
     @tool
@@ -386,13 +416,15 @@ def _add_lab_tools(ws: Workspace, tool) -> None:
                     grad_clip: float | None = None, eval_every: int | None = None,
                     device: Literal["auto", "cpu", "cuda", "mps"] | None = None, seed: int | None = None,
                     fresh: bool = False, wait_seconds: int = 0, graph: str | None = None) -> str:
-        """Train a language-model graph on a dataset: next-token prediction,
-        cross-entropy loss, AdamW with warmup and cosine decay. It runs in the
-        background and continues from the graph's saved weights (fresh=true
-        starts over from random weights). Settings left out keep their last
-        values. action='status' reports progress and a text sample; 'stop'
-        stops early and saves. wait_seconds (up to 600) waits for the run to
-        end before answering."""
+        """Train a graph on a dataset with cross-entropy loss and AdamW
+        (warmup, then cosine decay). A language model learns next-token
+        prediction on text; an image classifier learns labels of pictures
+        (block_size is for language models only). It runs in the background
+        and continues from the graph's saved weights (fresh=true starts over
+        from random weights). Settings left out keep their last values.
+        action='status' reports progress (and a text sample, or validation
+        accuracy); 'stop' stops early and saves. wait_seconds (up to 600)
+        waits for the run to end before answering."""
         if action == "start":
             settings = {k: v for k, v in dict(dataset=dataset, steps=steps, batch_size=batch_size,
                                               block_size=block_size, lr=lr, weight_decay=weight_decay,
@@ -468,6 +500,87 @@ def _add_lab_tools(ws: Workspace, tool) -> None:
                     f"{toks[t]!r}->" + "+".join(f"e{e + 1} {_pct(w)}" for e, w in zip(c["chosen"][t], c["weights"][t]))
                     for t in range(min(len(toks), 12)))
                 lines.append(f"  {tokens}" + (" ..." if len(toks) > 12 else ""))
+            return "\n".join(lines)
+
+        return await anyio.to_thread.run_sync(run)
+
+    @tool
+    async def evaluate(dataset: str | None = None, graph: str | None = None) -> str:
+        """Check an image classifier on validation images: accuracy overall
+        and per class, and which classes it mixes up (the confusion matrix).
+        dataset defaults to the one it trained on."""
+        def run() -> str:
+            r = lab.evaluate_images(graph, dataset)
+            names = r["classes"]
+            state = "" if r["trained"] else "UNTRAINED (random weights): "
+            lines = [f"{state}{r['summary']} ({r['dataset']})"]
+            if r["note"]:
+                lines.append(r["note"])
+            lines.append("per class: " + ", ".join(f"{names[i]} {_pct(a)}" for i, a in enumerate(r["per_class"])
+                                                    if a is not None))
+            lines.append("confusion (row: true class, columns: predicted " + " ".join(names[:len(r["confusion"][0])])
+                         + "):")
+            lines += [f"  {names[i]:>10}: " + " ".join(f"{v:>4}" for v in row) for i, row in enumerate(r["confusion"])]
+            if r["mistakes"]:
+                lines.append("surest mistakes (index: true -> predicted, confidence): " + ", ".join(
+                    f"{m['index']}: {names[m['label']]} -> {names[m['predicted']]} {_pct(m['prob'])}"
+                    for m in r["mistakes"][:8]))
+            return "\n".join(lines)
+
+        return await anyio.to_thread.run_sync(run)
+
+    @tool
+    async def classify(index: int = 0, dataset: str | None = None, graph: str | None = None) -> str:
+        """Show one validation picture (as characters) and the image
+        classifier's guess: the true class and the softmax probabilities of
+        the likeliest classes. index picks the picture (evaluate lists
+        mistakes by index)."""
+        def run() -> str:
+            r = lab.classify(graph, index=index, dataset=dataset)
+            data = images.load(r["dataset"])
+            art = images.ascii_art(data.val_x[index])
+            top = sorted(range(len(r["probs"])), key=lambda i: -r["probs"][i])[:5]
+            state = "" if r["trained"] else "UNTRAINED (random weights): "
+            verdict = "right" if r["predicted"] == r["label"] else "WRONG"
+            lines = [f"{r['dataset']} validation image {index}: true class {r['label_name']}", art,
+                     f"{state}predicted {r['predicted_name']} ({verdict}); softmax: "
+                     + ", ".join(f"{r['classes'][i]} {_pct(r['probs'][i])}" for i in top)]
+            if r["note"]:
+                lines.append(r["note"])
+            return "\n".join(lines)
+
+        return await anyio.to_thread.run_sync(run)
+
+    @tool
+    async def feature_maps(node: str, block: str | None = None, index: int = 0, dataset: str | None = None,
+                           graph: str | None = None) -> str:
+        """What one layer of an image classifier outputs for a validation
+        picture: for [B, C, H, W] layers, each channel's strength (mean and
+        max) and the strongest channels; for flat layers, the values. Inside a
+        block, every call of the block is reported. The canvas shows the maps
+        as pictures."""
+        def run() -> str:
+            r = lab.feature_maps(graph, node, block, index=index, dataset=dataset)
+            where = f"{block + '/' if block else ''}{node}"
+            state = "" if r["trained"] else ", UNTRAINED (random weights)"
+            lines = [f"{where} ({r['op']}) on {r['dataset']} image {index} (true {r['label_name']}, predicted "
+                     f"{r['predicted_name']} {_pct(r['prob'])}){state}"]
+            for c in r["calls"]:
+                if c["kind"] == "maps":
+                    strong = ", ".join(f"ch{i} mean {c['mean'][i]:.3g} max {c['max'][i]:.3g}" for i in c["strongest"][:5])
+                    dead = f"; {c['dead']} channels are all zero for this picture" if c["dead"] else ""
+                    lines.append(f"{c['label']}: {c['channels']} maps of {c['h']}x{c['w']}; strongest: {strong}{dead}")
+                else:
+                    vals = c["values"]
+                    top = sorted(range(len(vals)), key=lambda i: -vals[i])[:5]
+                    lines.append(f"{c['label']}: {c['features']} values from {c['min']:.3g} to {c['max']:.3g}; "
+                                 "largest: " + ", ".join(f"#{i} {vals[i]:.3g}" for i in top))
+            if r["filters"]:
+                f = r["filters"]
+                lines.append(f"{len(f['items'])} learned {f['k'][0]}x{f['k'][1]} filters over {f['in']} channel(s) "
+                             "(shown as pictures on the canvas)")
+            if r["note"]:
+                lines.append(r["note"])
             return "\n".join(lines)
 
         return await anyio.to_thread.run_sync(run)

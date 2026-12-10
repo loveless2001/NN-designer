@@ -19,7 +19,7 @@ import anyio
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
-from . import service
+from . import images, service
 from .graph import Graph
 from .hub import import_from_hub
 from .lab import get_lab
@@ -216,6 +216,37 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
     def add_dataset(params, body):
         name = lab.datasets.add(str(body["name"]), str(body["text"]))
         return {"name": name, "datasets": lab.datasets.list()}
+
+    # ----- image classifiers ----------------------------------------------
+    @route("/api/images")
+    def image_datasets(params, body):
+        return {"datasets": images.listing()}
+
+    @route("/api/images/{name}/samples")
+    def image_samples(params, body):
+        return lab.image_samples(params["name"])
+
+    @route("/api/images/{name}/download", "POST")
+    def download_images(params, body):
+        return lab.download_images(params["name"])
+
+    def picture(body: dict) -> dict:
+        index = body.get("index")
+        return {"index": None if index in (None, "") else int(index), "pixels": body.get("pixels"),
+                "dataset": body.get("dataset") or None}
+
+    @route("/api/graphs/{doc_id}/classify", "POST")
+    def classify(params, body):
+        return lab.classify(params["doc_id"], **picture(body))
+
+    @route("/api/graphs/{doc_id}/evaluate", "POST")
+    def evaluate(params, body):
+        return lab.evaluate_images(params["doc_id"], body.get("dataset") or None, int(body.get("limit") or 2000))
+
+    @route("/api/graphs/{doc_id}/features", "POST")
+    def features(params, body):
+        return lab.feature_maps(params["doc_id"], str(body["node"]), body.get("block") or None,
+                                max_channels=int(body.get("max_channels") or 64), **picture(body))
 
     @route("/api/graphs/{doc_id}/activate", "POST")
     def activate(params, body):

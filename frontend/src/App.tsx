@@ -156,6 +156,10 @@ export default function App() {
             if (r.status === "failed" && r.error) toast("error", `Training failed: ${r.error}`);
             return;
           }
+          if (ev.type === "download") {
+            window.dispatchEvent(new CustomEvent("nnd-download", { detail: ev }));
+            return;
+          }
           if (ev.type === "weights") {
             if (ev.doc === docRef.current?.id) refreshStack(ev.doc);
             return;
@@ -222,7 +226,7 @@ export default function App() {
     if (path.some((b) => !doc.graph!.blocks?.[b])) setPath([]);
     const g = viewGraph(doc, block);
     if (selected?.startsWith("@")) {
-      if (block || (stack && stack.doc === doc.id && !stack.lm)) setSelected(null);
+      if (block || (stack && stack.doc === doc.id && !stack.lm && !stack.image)) setSelected(null);
     } else if (selected && !g?.nodes.some((n) => n.id === selected)) setSelected(null);
   }, [doc, path, block, selected, stack]);
 
@@ -249,22 +253,58 @@ export default function App() {
   const graph = viewGraph(doc, block);
   const inference = viewInference(doc, block);
   const stages = useMemo<StageSpec | null>(() => {
-    if (block || !doc || !stack?.lm || stack.doc !== doc.id) return null;
+    if (block || !doc || !stack || stack.doc !== doc.id) return null;
     const t = stack.tokenizer;
     const mine = run && run.doc === doc.id ? run : null;
     const w = stack.weights;
     const training = runActive(mine);
+    if (stack.image) {
+      const img = stack.image;
+      const name = String(w?.dataset ?? stack.training?.dataset ?? "");
+      const ds = stack.image_datasets?.find((d) => d.name === name);
+      return {
+        input: img.input,
+        output: img.output,
+        labels: ["pixels", "scores", "scores vs label"],
+        before: {
+          stage: "data",
+          kicker: "pictures → tensor",
+          title: "Images",
+          sub: ds ? `${ds.title} · ${ds.kind}` : name,
+          tone: ds && ds.fits === false ? "warn" : undefined,
+        },
+        predict: {
+          stage: "predict",
+          kicker: "scores → class",
+          title: "Softmax · prediction",
+          sub: `probabilities over ${fullCount(img.classes)} classes`,
+        },
+        train: {
+          stage: "train",
+          kicker: "scores vs true label",
+          title: "Cross-entropy · AdamW",
+          sub: training
+            ? `step ${fullCount(mine!.step)} / ${fullCount(mine!.steps)}${mine!.accuracy != null ? ` · ${(mine!.accuracy * 100).toFixed(1)}% right` : ""}`
+            : usableWeights(w)
+              ? `${fullCount(w.steps)} steps on ${w.dataset}${w.val_acc != null ? ` · ${(w.val_acc * 100).toFixed(1)}% right` : ""}`
+              : "untrained",
+          tone: training ? "busy" : usableWeights(w) ? "ok" : undefined,
+        },
+      };
+    }
+    if (!stack.lm) return null;
     return {
       input: stack.lm.input,
       output: stack.lm.output,
-      tokenizer: {
+      labels: ["token ids", "logits", "logits vs next token"],
+      before: {
         stage: "tokenizer",
         kicker: "text → token ids",
         title: "Tokenizer",
         sub: t?.describe ?? `${t?.kind ?? "byte"} · learns from the training text`,
         tone: t?.fits === false || t?.error ? "warn" : undefined,
       },
-      generate: {
+      predict: {
         stage: "generate",
         kicker: "logits → next token",
         title: "Softmax · sampling",
@@ -318,12 +358,15 @@ export default function App() {
     if (!doc) return;
     try {
       const r = await api<ForwardResult>(`/api/graphs/${doc.id}/forward`, {});
-      toast(
-        "ok",
-        `Ran in ${r.ms.toFixed(1)} ms: ${r.inputs.map((s) => `(${s.join(", ")})`).join(", ")} → ${r.outputs
-          .map((s) => `(${s.join(", ")})`)
-          .join(", ")} · ${fullCount(r.params)} params`,
-      );
+      const ran = `Ran in ${r.ms.toFixed(1)} ms: ${r.inputs.map((s) => `(${s.join(", ")})`).join(", ")} → ${r.outputs
+        .map((s) => `(${s.join(", ")})`)
+        .join(", ")} · ${fullCount(r.params)} params`;
+      if (r.mismatches.length) {
+        const more = r.mismatches.length > 1 ? ` (and ${r.mismatches.length - 1} more)` : "";
+        toast("error", `${ran}, but the canvas shows a wrong shape: ${r.mismatches[0].text}${more}. This is a bug in NN Designer's shape rules.`);
+      } else {
+        toast("ok", `${ran} · all ${r.checked} layers match their shapes on the canvas`);
+      }
     } catch (e) {
       toast("error", (e as Error).message);
     }

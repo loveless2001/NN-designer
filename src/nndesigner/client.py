@@ -106,6 +106,10 @@ class App:
         """Add training text; returns the dataset's name."""
         return self._post("/api/datasets", {"name": name, "text": text})["name"]
 
+    def image_datasets(self) -> list[dict]:
+        """Picture datasets for classifiers: drawn here, or downloaded once."""
+        return self._get("/api/images")["datasets"]
+
     def training(self) -> dict | None:
         """The current or last training run, if any."""
         return self._get("/api/training")["run"]
@@ -204,7 +208,9 @@ class RemoteGraph:
         self._edit("redo", steps=steps)
 
     def forward(self, batch_size: int = 2, seq_len: int = 8) -> dict:
-        """Build the real model in the app and push random inputs through it."""
+        """Build the real model in the app and push random inputs through it.
+        ``mismatches`` lists any layer whose real output differs from the shape
+        the designer predicted (empty when all ``checked`` layers agree)."""
         return self.app._post(self._path("/forward"), {"batch_size": batch_size, "seq_len": seq_len})
 
     # ----- language models -------------------------------------------------
@@ -289,8 +295,63 @@ class RemoteGraph:
         r["pieces"] = [t["text"] for t in r["tokens"]]
         return r
 
+    # ----- image classifiers ---------------------------------------------
+    def classify(self, index: int | None = None, pixels: Any = None, dataset: str | None = None) -> dict:
+        """The model's guess for a validation picture (``index``) or your own
+        ``pixels`` (a tensor or nested list [H, W] or [C, H, W] of 0-1
+        values). Adds ``image`` (uint8 [C, H, W]) and ``probs`` as tensors."""
+        r = self.app._post(self._path("/classify"), {"index": index, "pixels": _plain(pixels), "dataset": dataset})
+        import torch
+        r["image"] = _decode(r["image"], r["shape"])
+        r["probs"] = torch.tensor(r["probs"])
+        return r
+
+    def evaluate(self, dataset: str | None = None, limit: int = 2000) -> dict:
+        """Accuracy on validation pictures, per class, and which classes get
+        mixed up. Adds ``confusion`` as a tensor [true class, predicted]."""
+        import torch
+        r = self.app._post(self._path("/evaluate"), {"dataset": dataset, "limit": limit})
+        r["confusion"] = torch.tensor(r["confusion"])
+        for item in r["gallery"] + r["mistakes"]:
+            item["image"] = _decode(item["image"], r["shape"])
+        return r
+
+    def feature_maps(self, node: str, block: str | None = None, index: int | None = None, pixels: Any = None,
+                     dataset: str | None = None, max_channels: int = 64) -> dict:
+        """What layer ``node`` outputs for one picture. Adds ``maps`` to each
+        call: a tensor [channels, H, W] (8-bit precision), or [features] for a
+        flat layer; and ``filters``, a Conv2d's learned kernels, if any."""
+        import torch
+        r = self.app._post(self._path("/features"), {"node": node, "block": block, "index": index,
+                                                      "pixels": _plain(pixels), "dataset": dataset,
+                                                      "max_channels": max_channels})
+        for c in r["calls"]:
+            if c["kind"] == "maps":
+                u = torch.stack([_decode(m, [1, c["h"], c["w"]])[0] for m in c["maps"]]).float() / 255
+                lo, hi = torch.tensor(c["min"]).reshape(-1, 1, 1), torch.tensor(c["max"]).reshape(-1, 1, 1)
+                c["maps"] = lo + (hi - lo) * u
+            else:
+                c["maps"] = torch.tensor(c["values"])
+        r["image"] = _decode(r["image"], r["shape"])
+        if r["filters"]:
+            f = r["filters"]
+            shape = [f["in"], *f["k"]]
+            f["weights"] = torch.stack([(_decode(x, shape).float() - 127.5) / 127.5 * f["scale"] for x in f["items"]])
+        return r
+
     def __repr__(self) -> str:
         return f"<graph {self.id!r} in the app at {self.app.url}>"
+
+
+def _plain(pixels: Any) -> Any:
+    return pixels.tolist() if hasattr(pixels, "tolist") else pixels
+
+
+def _decode(data: str, shape: list[int]):
+    import base64
+
+    import torch
+    return torch.frombuffer(bytearray(base64.b64decode(data)), dtype=torch.uint8).reshape(shape)
 
 
 def _progress(run: dict) -> str:
@@ -299,7 +360,11 @@ def _progress(run: dict) -> str:
         parts.append(f"loss {run['loss']:.3f}")
     if run.get("val_loss") is not None:
         parts.append(f"val {run['val_loss']:.3f}")
+    if run.get("accuracy") is not None:
+        parts.append(f"accuracy {run['accuracy'] * 100:.1f}%")
     if run.get("tokens_per_sec"):
         parts.append(f"{run['tokens_per_sec']:,} tok/s on {run['device']}")
+    if run.get("images_per_sec"):
+        parts.append(f"{run['images_per_sec']:,} img/s on {run['device']}")
     parts.append(f"{run['elapsed']}s")
     return " · ".join(parts)

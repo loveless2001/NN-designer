@@ -6,6 +6,7 @@ import type { GNode, NodeInfo, OpSpec, RunInfo, StackInfo, TokenizeResult } from
 import type { Stage } from "./StageNode";
 import { AttentionPreview } from "./Attention";
 import { RoutingPreview } from "./Routing";
+import { FeatureMapsPreview, imageDatasetOf, Pixels, useImageSamples } from "./Vision";
 
 const CARD_W = 384;
 const GAP = 12;
@@ -185,6 +186,15 @@ export function LayerInfo({
           version={`${stack.weights?.saved ?? 0}|${version}`}
         />
       )}
+      {stack?.image && info?.out && !info.error && (info.out.length === 4 || info.out.length === 2) && (
+        <FeatureMapsPreview
+          docId={docId}
+          block={block}
+          node={node.id}
+          stack={stack}
+          version={`${stack.weights?.saved ?? 0}|${version}`}
+        />
+      )}
       {stack?.lm && node.op === "SelfAttention" && (
         <p className="info-note">
           Its attention weights stay inside this fused layer. To see them as a heatmap, set <code>attention</code> to{" "}
@@ -256,8 +266,108 @@ function isAttentionMap(node: GNode, info?: NodeInfo): boolean {
   return node.op === "Softmax" && !!out && out.length === 4 && String(out[2]) === String(out[3]);
 }
 
-/** The stack around a language model: what each stage does, in PyTorch, with this model's numbers. */
-export function StageInfo({
+/** The stack around a model: what each stage does, in PyTorch, with this model's numbers. */
+export function StageInfo(props: { stage: Stage; docId: string; stack: StackInfo; run: RunInfo | null }) {
+  return props.stack.image ? <ImageStageInfo {...props} /> : <TextStageInfo {...props} />;
+}
+
+function ImageStageInfo({ stage, docId, stack, run }: { stage: Stage; docId: string; stack: StackInfo; run: RunInfo | null }) {
+  const img = stack.image!;
+  const K = img.classes;
+  const name = imageDatasetOf(stack);
+  const ds = stack.image_datasets?.find((d) => d.name === name);
+  const samples = useImageSamples(name, stage === "data" && Boolean(ds?.available));
+  const cfg = { ...stack.defaults, ...(stack.training ?? {}) } as Record<string, number | string>;
+  const params = run?.doc === docId && run.params ? run.params : stack.weights?.params;
+  const kind = "image classifier";
+  if (stage === "data") {
+    const [c, h, w] = ds?.shape ?? [1, 28, 28];
+    const note = ds?.note ?? "";
+    const size = note.match(/resized to (\d+)x(\d+)/);
+    const flat = note.match(/flattened to (\d+)/);
+    return (
+      <>
+        <StageHead title="Images" kicker="pictures → tensor" kind={kind} />
+        <p className="info-summary">
+          The model only reads numbers. A picture is a grid of pixels from 0 (dark) to 255 (bright), one grid per color
+          channel. They are scaled, fitted to the input's shape [B, {img.shape.join(", ")}], and normalized.
+        </p>
+        {samples && samples.name === name && (
+          <div className="stage-samples">
+            {samples.rows.map((r) => (
+              <span key={r.label} title={r.label}>
+                <Pixels data={r.images[0]} shape={samples.shape} size={30} />
+                <small>{r.label}</small>
+              </span>
+            ))}
+          </div>
+        )}
+        <CodeBlock
+          title="PyTorch"
+          code={[
+            `# ${ds?.title ?? name}: ${ds ? fullCount(ds.train) : "?"} training pictures in ${ds?.classes.length ?? K} classes`,
+            `x = images.float() / 255  # [B, ${c}, ${h}, ${w}], 0 to 1`,
+            ...(note.includes("repeated over 3") ? [`x = x.repeat(1, 3, 1, 1)  # gray into 3 color channels`] : []),
+            ...(note.includes("turned gray") ? [`x = (x * torch.tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)).sum(1, keepdim=True)`] : []),
+            ...(size ? [`x = F.interpolate(x, size=(${size[1]}, ${size[2]}), mode="bilinear")`] : []),
+            samples ? `x = (x - ${samples.mean.toFixed(3)}) / ${samples.std.toFixed(3)}  # mean 0, std 1` : `x = (x - mean) / std  # mean 0, std 1`,
+            ...(flat ? [`x = x.flatten(1)  # [B, ${flat[1]}]`] : []),
+            `scores = model(x)  # [B, ${K}]: the input "${img.input}"`,
+          ].join("\n")}
+        />
+        <p className="info-note">Each picture also has a label: the number of its class, 0 to {(ds?.classes.length ?? K) - 1}.</p>
+      </>
+    );
+  }
+  if (stage === "predict") {
+    return (
+      <>
+        <StageHead title="Softmax · prediction" kicker="scores → class" kind={kind} />
+        <p className="info-summary">
+          The last layer gives one score (a logit) per class. Softmax turns the scores into probabilities that add up
+          to 1; the answer is the class with the highest one.
+        </p>
+        <CodeBlock
+          title="PyTorch"
+          code={[
+            `scores = model(x)  # [B, ${K}]`,
+            `probs = scores.softmax(dim=-1)  # each row sums to 1`,
+            `pred = probs.argmax(dim=-1)  # [B]: the predicted class`,
+          ].join("\n")}
+        />
+        <p className="info-note">The Predict tab shows the mistakes, which classes get mixed up, and your own drawings.</p>
+      </>
+    );
+  }
+  return (
+    <>
+      <StageHead title="Cross-entropy · AdamW" kicker="scores vs true label" kind={kind} />
+      <p className="info-summary">
+        Training shows the model a batch of pictures and scores how much probability it gave to each true class.
+        Backpropagation finds how every weight affected that score, and AdamW nudges them all to do better.
+      </p>
+      <CodeBlock
+        title="PyTorch"
+        code={[
+          `# a batch of ${cfg.batch_size} pictures and their labels`,
+          `scores = model(x)  # [${cfg.batch_size}, ${K}]`,
+          `loss = F.cross_entropy(scores, labels)  # labels: [${cfg.batch_size}] long`,
+          `# a gradient for each ${params ? `of the ${fullCount(params)} weights` : "weight"}`,
+          `loss.backward()`,
+          `nn.utils.clip_grad_norm_(model.parameters(), ${cfg.grad_clip})`,
+          `# AdamW, peak lr ${cfg.lr}, warmup then cosine decay`,
+          `optimizer.step()`,
+          `optimizer.zero_grad()`,
+        ].join("\n")}
+      />
+      <p className="info-note">
+        A model that guesses uniformly scores ln {K} ≈ {Math.log(K).toFixed(2)}; lower means better predictions.
+      </p>
+    </>
+  );
+}
+
+function TextStageInfo({
   stage,
   docId,
   stack,
@@ -365,7 +475,7 @@ export function StageInfo({
   );
 }
 
-function StageHead({ title, kicker }: { title: string; kicker: string }) {
+function StageHead({ title, kicker, kind = "language-model stack" }: { title: string; kicker: string; kind?: string }) {
   return (
     <>
       <header className="info-head">
@@ -373,7 +483,7 @@ function StageHead({ title, kicker }: { title: string; kicker: string }) {
           <i />
           {title}
         </span>
-        <span className="info-kind">language-model stack</span>
+        <span className="info-kind">{kind}</span>
       </header>
       <div className="info-id">{kicker}</div>
     </>

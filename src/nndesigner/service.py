@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from .codegen import _call, generate_code
-from .compile import GraphModule, example_inputs
+from .compile import GraphModule, ShapeCheck, example_inputs
 from .ops import OPS, CATEGORY_ORDER, REQUIRED, human_count
 from .shapes import Inference, NodeInfo
 from .store import Document, EditError, Workspace
@@ -34,7 +34,8 @@ def resize_document(ws: Workspace, doc_id: str | None, options: dict, author: st
 
 
 def run_forward(doc: Document, batch_size: int = 2, seq_len: int = 8) -> dict:
-    """Build the real PyTorch model and push random inputs through it."""
+    """Build the real PyTorch model and push random inputs through it, checking
+    that every layer outputs the shape and type the designer predicted."""
     import torch
 
     inf = doc.inference
@@ -44,11 +45,15 @@ def run_forward(doc: Document, batch_size: int = 2, seq_len: int = 8) -> dict:
     model = GraphModule(doc.graph, inf).eval()
     xs = example_inputs(doc.graph, inf, batch_size, seq_len)
     start = time.perf_counter()
+    check = ShapeCheck()
     try:
-        with torch.no_grad():
+        with torch.no_grad(), check:
             out = model(*xs)
     except RuntimeError as e:
-        raise EditError(f"PyTorch error while running the model: {e}") from e
+        # a wrong shape rule upstream is the likelier cause; say so
+        before = (f". Before it, {check.mismatches[0]['text']}; that is a bug in NN Designer's shape rules, "
+                  "and the likely cause" if check.mismatches else "")
+        raise EditError(f"PyTorch error while running the model: {e}{before}") from e
     outs = out if isinstance(out, tuple) else (out,)
     return {
         "inputs": [list(x.shape) for x in xs],
@@ -56,6 +61,8 @@ def run_forward(doc: Document, batch_size: int = 2, seq_len: int = 8) -> dict:
         "ms": (time.perf_counter() - start) * 1000,
         "params": sum(p.numel() for p in model.parameters()),
         "designer_params": inf.total_params,
+        "checked": check.checked,
+        "mismatches": check.mismatches,
     }
 
 

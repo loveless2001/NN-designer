@@ -9,6 +9,7 @@ from starlette.testclient import TestClient
 from nndesigner import service
 from nndesigner.codegen import generate_code
 from nndesigner.compile import GraphModule
+from nndesigner.graph import Graph
 from nndesigner.datasets import DatasetError, Datasets
 from nndesigner.lab import LabError, get_lab, lm_info
 from nndesigner.mcp_server import create_server
@@ -186,11 +187,15 @@ def test_training_on_the_gpu(tmp_path, template):
 
 def test_training_refuses_graphs_that_are_not_language_models(tmp_path):
     ws = Workspace(tmp_path)
-    ws.add_document("mlp", build_template("mlp"))
+    ws.add_document("empty", Graph("empty"))
     lab = get_lab(ws)
     with pytest.raises(LabError, match="language model"):
+        lab.start("empty", QUICK)
+    reason = lab.stack("empty")["reason"]
+    assert lab.stack("empty")["lm"] is None and "language model" in reason and "Image classifiers" in reason
+    ws.add_document("mlp", build_template("mlp"))  # an image classifier: no context length to set
+    with pytest.raises(LabError, match="block_size"):
         lab.start("mlp", QUICK)
-    assert lab.stack("mlp")["lm"] is None and "language model" in lab.stack("mlp")["reason"]
     doc = tiny_llama(ws)
     for bad in ({"steps": 0}, {"lr": -1}, {"dataset": "nope"}, {"block_size": 40_000}, {"unknown": 1}):
         with pytest.raises(LabError):
