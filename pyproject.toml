@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nn-designer"
+version = "0.1.0"
+description = "Visual neural-network designer with a local MCP server for coding agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "huggingface_hub>=0.24",
+    "mcp>=2.0",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+nndesigner = "nndesigner.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+nndesigner = ["web/*", "web/assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["network: test talks to the Hugging Face Hub (deselect with -m 'not network')"]

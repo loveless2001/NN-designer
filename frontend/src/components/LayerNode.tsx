@@ -1,0 +1,51 @@
+import { memo, type CSSProperties } from "react";
+import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
+import { CATEGORY_COLORS, fullCount, humanCount, paramSummary, shapeText } from "../format";
+import type { GNode, NodeInfo, OpSpec } from "../types";
+
+export type LayerData = {
+  node: GNode;
+  info?: NodeInfo;
+  spec?: OpSpec;
+  isOutput: boolean;
+  flash: boolean;
+};
+export type LayerNodeType = Node<LayerData, "layer">;
+
+function LayerNodeView({ data, selected }: NodeProps<LayerNodeType>) {
+  const { node, info, spec, isOutput, flash } = data;
+  const color = CATEGORY_COLORS[spec?.category ?? "shape"] ?? "#64748b";
+  const isInput = node.op === "Input";
+  const isBlock = node.op === "Block";
+  const repeat = Number(node.params.repeat ?? 1);
+  const classes = ["layer", selected && "selected", info?.error && "has-error", flash && "flash", isBlock && "is-block"]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <div className={classes} style={{ "--c": color } as CSSProperties}>
+      {!isInput && <Handle type="target" position={Position.Top} />}
+      <div className="layer-head">
+        <span className="layer-op">{node.op}</span>
+        {info && info.params > 0 && (
+          <span className="layer-count" title={`${fullCount(info.params)} parameters`}>
+            {humanCount(info.params)}
+          </span>
+        )}
+        {info?.tied_to && <span className="layer-count" title={`weights shared with ${info.tied_to}`}>tied</span>}
+      </div>
+      <div className="layer-id">{node.id}</div>
+      <div className="layer-sub">{paramSummary(node) || spec?.summary}</div>
+      {isOutput && info?.out && <div className="layer-out">output {shapeText(info.out, info.dtype)}</div>}
+      {info?.error && (
+        <div className="layer-error" title={info.error}>
+          {info.error}
+        </div>
+      )}
+      {isBlock && repeat > 1 && <div className="repeat-badge">×{repeat}</div>}
+      <Handle type="source" position={Position.Bottom} />
+    </div>
+  );
+}
+
+export const LayerNode = memo(LayerNodeView);

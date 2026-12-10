@@ -1,0 +1,71 @@
+import pytest
+import torch
+
+from nndesigner.codegen import _camel, generate_code
+from nndesigner.compile import GraphModule, example_inputs
+from nndesigner.shapes import infer
+from nndesigner.templates import TEMPLATES, TemplateError, build_template
+
+# Published parameter counts (torchvision / the original model releases).
+KNOWN_COUNTS = [
+    ("lenet5", None, 61_706),
+    ("resnet", "resnet18", 11_689_512),
+    ("resnet", "resnet34", 21_797_672),
+    ("gpt", "gpt2", 124_439_808),
+    ("gpt", "gpt2-medium", 354_823_168),
+    ("llama", "llama-3.2-1b", 1_235_814_400),
+]
+
+
+@pytest.mark.parametrize("template,preset,count", KNOWN_COUNTS)
+def test_templates_match_published_parameter_counts(template, preset, count):
+    inf = infer(build_template(template, preset=preset))
+    assert inf.ok, inf.errors
+    assert inf.total_params == count
+
+
+SMALL = [("mlp", None), ("lenet5", None), ("cnn", None), ("resnet", "cifar-mini"), ("gpt", None), ("llama", None)]
+
+
+@pytest.mark.parametrize("template,preset", SMALL)
+def test_exported_code_computes_the_same_function(template, preset):
+    torch.manual_seed(0)
+    g = build_template(template, preset=preset)
+    inf = infer(g)
+    model = GraphModule(g, inf).eval()
+    assert sum(p.numel() for p in model.parameters()) == inf.total_params
+
+    ns: dict = {}
+    exec(compile(generate_code(g, inf), "<export>", "exec"), ns)
+    exported = ns[_camel(g.name)]()
+    exported.load_state_dict(model.state_dict())  # same names, same shapes
+    exported.eval()
+    xs = example_inputs(g, inf)
+    with torch.no_grad():
+        assert torch.allclose(model(*xs), exported(*xs), atol=1e-5)
+
+
+def test_every_template_builds_with_defaults():
+    for t in TEMPLATES.values():
+        assert infer(build_template(t.id)).ok, t.id
+
+
+def test_template_option_errors():
+    with pytest.raises(TemplateError, match="no option 'layers'"):
+        build_template("llama", {"layers": 2})
+    with pytest.raises(TemplateError, match="no preset"):
+        build_template("gpt", preset="gpt5")
+
+
+def test_llama_state_dict_names_match_hugging_face_layout():
+    """Node ids mirror transformers' names, so loading real weights later is a
+    prefix strip, not a conversion."""
+    g = build_template("llama", {"n_layers": 2, "tie_embeddings": False})
+    keys = set(GraphModule(g).state_dict())
+    expected = {"embed_tokens.weight", "norm.weight", "lm_head.weight"}
+    for i in range(2):
+        for name in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                     "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "input_layernorm",
+                     "post_attention_layernorm"):
+            expected.add(f"layers.{i}.{name}.weight")
+    assert keys == expected

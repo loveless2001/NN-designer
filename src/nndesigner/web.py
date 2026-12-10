@@ -1,0 +1,197 @@
+"""The canvas: the built web app, its JSON API and a live event stream,
+served from the same local app as the MCP endpoint.
+
+Requests must come from the server's own origin (checked through the Host and
+Origin headers, and JSON bodies only), so other websites open in the browser
+cannot drive the API.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import anyio
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+
+from . import service
+from .graph import Graph
+from .hub import import_from_hub
+from .store import Workspace
+from .templates import build_template
+
+WEB_DIR = Path(__file__).parent / "web"
+
+
+def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
+    allowed = {f"{h}:{port}" for h in {host, "127.0.0.1", "localhost"}}
+
+    def refuse(request: Request, write: bool = False) -> Response | None:
+        if request.headers.get("host", "") not in allowed:
+            return JSONResponse({"error": "unexpected Host header"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin and origin.split("://", 1)[-1] not in allowed:
+            return JSONResponse({"error": "cross-origin requests are not allowed"}, status_code=403)
+        if write and not request.headers.get("content-type", "").startswith("application/json"):
+            return JSONResponse({"error": "send JSON"}, status_code=415)
+        return None
+
+    def route(path: str, method: str = "GET"):
+        """Register a JSON API route; ValueErrors become 400s with their message."""
+        def deco(fn):
+            async def endpoint(request: Request) -> Response:
+                bad = refuse(request, write=method == "POST")
+                if bad:
+                    return bad
+                body: dict = {}
+                if method == "POST":
+                    try:
+                        body = await request.json()
+                    except ValueError:
+                        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+                    if not isinstance(body, dict):
+                        return JSONResponse({"error": "expected a JSON object"}, status_code=400)
+                try:
+                    result = await anyio.to_thread.run_sync(lambda: fn(request.path_params, body))
+                except KeyError as e:
+                    return JSONResponse({"error": f"missing field {e}"}, status_code=400)
+                except ValueError as e:
+                    return JSONResponse({"error": str(e)}, status_code=400)
+                return JSONResponse(result)
+            mcp.custom_route(path, methods=[method], include_in_schema=False)(endpoint)
+            return fn
+        return deco
+
+    def doc_view(doc_id: str) -> dict:
+        return service.document_json(ws, ws.get(doc_id))
+
+    # ----- reads ---------------------------------------------------------
+    @route("/api/state")
+    def state(params, body):
+        return service.state_json(ws)
+
+    @route("/api/catalog")
+    def catalog(params, body):
+        return service.catalog_json()
+
+    @route("/api/graphs/{doc_id}")
+    def graph(params, body):
+        return doc_view(params["doc_id"])
+
+    @route("/api/graphs/{doc_id}/code")
+    def code(params, body):
+        text, _ = service.export_code(ws, ws.get(params["doc_id"]))
+        return {"code": text}
+
+    # ----- writes --------------------------------------------------------
+    @route("/api/graphs", "POST")
+    def create(params, body):
+        template = body.get("template")
+        name = body.get("name") or None
+        graph = build_template(template, body.get("options"), body.get("preset"), name) if template \
+            else Graph(name or "untitled")
+        doc = ws.add_document(name or graph.name, graph, author="user")
+        return doc_view(doc.id)
+
+    @route("/api/import", "POST")
+    def import_model(params, body):
+        r = import_from_hub(str(body["source"]))
+        doc = ws.add_document(r.repo_id.split("/")[-1], r.graph, structure=r.tree, info=r.info(), author="user")
+        return doc_view(doc.id)
+
+    @route("/api/graphs/{doc_id}/activate", "POST")
+    def activate(params, body):
+        ws.use(params["doc_id"])
+        return {"ok": True}
+
+    @route("/api/graphs/{doc_id}/forward", "POST")
+    def forward(params, body):
+        return service.run_forward(ws.get(params["doc_id"]), int(body.get("batch_size", 2)),
+                                   int(body.get("seq_len", 8)))
+
+    @route("/api/graphs/{doc_id}/edit", "POST")
+    def edit(params, body):
+        doc_id, block, a = params["doc_id"], body.get("block"), body["action"]
+        result: Any = None
+        if a == "add_layer":
+            result = ws.add_layer(body["op"], body.get("params"), body.get("inputs"), body.get("id"), block,
+                                  doc_id, "user", body.get("pos"), bool(body.get("insert")))
+        elif a == "connect":
+            ws.connect(body["src"], body["dst"], body.get("port"), block, doc_id, "user", bool(body.get("replace")))
+        elif a == "remove":
+            for target in body["targets"]:
+                ws.remove(target, block, doc_id, "user")
+        elif a == "set_params":
+            ws.set_params(body["node"], body["params"], block, doc_id, "user")
+        elif a == "rename":
+            ws.rename(body["node"], body["new_id"], block, doc_id, "user")
+        elif a == "create_block":
+            result = ws.create_block(body["name"], int(body.get("inputs", 1)), doc_id, "user")
+        elif a == "layout":
+            ws.set_positions(body["positions"], block, doc_id, "user")
+        elif a in ("undo", "redo"):
+            result = getattr(ws, a)(doc_id, int(body.get("steps", 1)), "user")
+        elif a == "resize":
+            result = service.resize_document(ws, doc_id, body["options"], "user")
+        else:
+            raise ValueError(f"unknown action {a!r}")
+        return {"result": result, "doc": doc_view(doc_id)}
+
+    # ----- live events -----------------------------------------------------
+    async def events(request: Request) -> Response:
+        bad = refuse(request)
+        if bad:
+            return bad
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=500)
+
+        def put(event: dict) -> None:
+            if not queue.full():
+                queue.put_nowait(event)
+
+        unsubscribe = ws.subscribe(lambda e: loop.call_soon_threadsafe(put, e))
+
+        async def stream():
+            try:
+                yield "retry: 2000\n\n"
+                while not await request.is_disconnected():
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=15)
+                        yield f"data: {json.dumps(event)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+            finally:
+                unsubscribe()
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    mcp.custom_route("/api/events", methods=["GET"], include_in_schema=False)(events)
+
+    # ----- static files ----------------------------------------------------
+    async def index(request: Request) -> Response:
+        bad = refuse(request)
+        if bad:
+            return bad
+        page = WEB_DIR / "index.html"
+        if not page.exists():
+            return Response("The canvas is not built yet: run `npm install && npm run build` in frontend/.",
+                            media_type="text/plain", status_code=503)
+        return FileResponse(page, headers={"Cache-Control": "no-cache"})
+
+    async def asset(request: Request) -> Response:
+        root = (WEB_DIR / "assets").resolve()
+        path = (root / request.path_params["path"]).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            return Response("not found", status_code=404)
+        return FileResponse(path, headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+    async def favicon(request: Request) -> Response:
+        path = WEB_DIR / "favicon.svg"
+        return FileResponse(path) if path.exists() else Response(status_code=404)
+
+    mcp.custom_route("/", methods=["GET"], include_in_schema=False)(index)
+    mcp.custom_route("/assets/{path:path}", methods=["GET"], include_in_schema=False)(asset)
+    mcp.custom_route("/favicon.svg", methods=["GET"], include_in_schema=False)(favicon)
