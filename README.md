@@ -71,13 +71,17 @@ NNDesigner/
   history/<id>.json   undo/redo and change log, kept apart from the design
   trash/              deleted graphs (and their weights), restorable
   exports/            PyTorch files written by export_code
-  weights/<id>.pt     trained weights (a PyTorch state_dict) + <id>.json: steps, dataset, loss
+  weights/<id>.safetensors  trained tensors and metadata (steps, dataset, loss)
   data/<name>.txt     training text you added
 ```
 
 Weights follow their graph when it is renamed, duplicated, deleted or
-restored. They are loaded with `torch.load(weights_only=True)`, so a weights
-file cannot run code.
+restored. They are saved as safetensors, which holds only numbers, so a
+weights file cannot run code. Weights saved by earlier versions (`.pt`) load
+only on a PyTorch that reads them safely (2.10–2.13 or 2.15 and later; older
+releases can run code hidden in such a file). On other versions the canvas
+marks them unusable and training starts again from random weights; once new
+weights are saved, the old files move to the trash.
 
 A design file is plain JSON (`"format": "nndesigner", "version": 1`) that you
 can commit next to your code or send to someone. Use the **⋯** menu next to the
@@ -146,8 +150,12 @@ Llama, Qwen2 and GPT-2 models. The canvas then draws the stack around it: a
   thread, on `auto` / `cpu` / `cuda` / `mps`. Built-in datasets are generated
   locally, nothing is downloaded: `addition` (`37+45=82`), `reverse`, `sort`
   and `sentences` (a small English grammar). **Add your own text** to train on
-  anything else. If you edit the graph after training, the layers that still
-  fit keep their weights and the changed ones start fresh.
+  anything else. Before training, the lab checks that no prediction depends
+  on later tokens (a missing attention mask would let the model copy the
+  answer), then every position learns to predict its next token. After a
+  graph edit, compatible layers keep their weights. Changing the tokenizer
+  starts again from random weights, since every token id means something
+  else.
 - **Generate.** The prompt is tokenized and the model runs on it. Softmax turns
   the last position's logits into probabilities and one token is sampled
   (temperature, top-k), then this repeats. Each output token shows how likely

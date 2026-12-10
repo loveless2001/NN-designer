@@ -4,7 +4,7 @@ import { api, subscribe } from "./api";
 import { Canvas, type StageSpec } from "./components/Canvas";
 import { GraphInspector, NodeInspector } from "./components/Inspector";
 import { Palette } from "./components/Palette";
-import { runActive, StackPanel, StackSummary } from "./components/Stack";
+import { runActive, StackPanel, StackSummary, usableWeights } from "./components/Stack";
 import type { Stage } from "./components/StageNode";
 import {
   Activity,
@@ -120,14 +120,16 @@ export default function App() {
   }, [refreshState, openDoc, toast]);
 
   // The language-model stack around the open graph: tokenizer, training, weights.
+  const acceptStack = useCallback((s: StackInfo) => {
+    setStack((current) => (docRef.current?.id === s.doc ? s : current));
+  }, []);
   const refreshStack = useCallback(async (id: string) => {
     try {
-      const s = await api<StackInfo>(`/api/graphs/${id}/stack`);
-      setStack((cur) => (docRef.current?.id === id ? s : cur));
+      acceptStack(await api<StackInfo>(`/api/graphs/${id}/stack`));
     } catch {
       /* not fatal: the stack panels just stay hidden */
     }
-  }, []);
+  }, [acceptStack]);
   useEffect(() => {
     if (doc?.editable) refreshStack(doc.id);
     else setStack(null);
@@ -196,6 +198,7 @@ export default function App() {
           if (ev.type === "changed") refreshState();
           if (!cur || ev.doc !== cur.id) return;
           const next = await api<Doc>(`/api/graphs/${cur.id}`);
+          if (docRef.current?.id !== cur.id) return;
           const from = REMOTE[ev.author ?? ""];
           if (ev.type === "changed" && from) {
             const changed = changedNodes(viewGraph(cur, blockRef.current), viewGraph(next, blockRef.current));
@@ -205,7 +208,7 @@ export default function App() {
             }
             toast(from.kind, ev.summary ?? "changed the graph");
           }
-          setDoc(next);
+          setDoc((current) => (current?.id === next.id ? next : current));
         } catch {
           /* the next event will resync */
         }
@@ -273,10 +276,10 @@ export default function App() {
         title: "Cross-entropy · AdamW",
         sub: training
           ? `step ${fullCount(mine!.step)} / ${fullCount(mine!.steps)}${mine!.loss != null ? ` · loss ${mine!.loss.toFixed(2)}` : ""}`
-          : w
+          : usableWeights(w)
             ? `${fullCount(w.steps)} steps on ${w.dataset} · loss ${(w.val_loss ?? w.loss).toFixed(2)}`
             : "untrained",
-        tone: training ? "busy" : w ? "ok" : undefined,
+        tone: training ? "busy" : usableWeights(w) ? "ok" : undefined,
       },
     };
   }, [block, doc, stack, run]);
@@ -630,8 +633,11 @@ export default function App() {
                   run={run}
                   tab={stageTab}
                   onTab={(t) => setSelected(`@${t}`)}
-                  onStack={setStack}
-                  onDoc={(d) => (setDoc(d), refreshState().catch(() => undefined))}
+                  onStack={acceptStack}
+                  onDoc={(d) => {
+                    setDoc((current) => (current?.id === d.id ? d : current));
+                    refreshState().catch(() => undefined);
+                  }}
                   onRun={setRun}
                   onError={(m) => toast("error", m)}
                   onInfo={(m) => toast("ok", m)}

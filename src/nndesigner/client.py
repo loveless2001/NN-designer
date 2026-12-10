@@ -5,7 +5,6 @@ activity panel. Get an :class:`App` with ``nndesigner.connect()``.
 """
 from __future__ import annotations
 
-import io
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -146,14 +145,14 @@ class RemoteGraph:
 
     def weights(self) -> dict[str, torch.Tensor] | None:
         """The trained weights (a state dict), or None before training."""
-        import torch
+        from safetensors.torch import load
         try:
             data = self.app._call("GET", self._path("/weights"), raw=True)
         except AppError as e:
             if "no trained weights" in str(e):
                 return None
             raise
-        return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+        return load(data)
 
     def module(self, weights: bool = True) -> GraphModule:
         """The PyTorch model, with the trained weights when there are any."""

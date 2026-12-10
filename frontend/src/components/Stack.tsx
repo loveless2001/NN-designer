@@ -1,9 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { fullCount, humanCount, tokenText } from "../format";
-import type { DatasetInfo, Doc, GenResult, GenToken, RunInfo, StackInfo, Token, TokenizeResult, TrainPoint } from "../types";
+import type {
+  DatasetInfo,
+  Doc,
+  GenResult,
+  GenToken,
+  RunInfo,
+  StackInfo,
+  Token,
+  TokenizeResult,
+  TrainPoint,
+  WeightsInfo,
+} from "../types";
 import type { Stage } from "./StageNode";
 import { Modal } from "./Panels";
+
+/** Saved weights that this model will actually start from. */
+export function usableWeights(w: WeightsInfo | null | undefined): w is WeightsInfo {
+  return !!w && w.matches_tokenizer !== false && !w.unusable;
+}
+const sentence = (s: string) => `${s[0].toUpperCase()}${s.slice(1)}.`;
 
 const ACTIVE = new Set(["starting", "preparing", "running"]);
 export const runActive = (r: RunInfo | null | undefined) => Boolean(r && ACTIVE.has(r.status));
@@ -72,7 +89,7 @@ export function StackSummary({ stack, run, onOpen }: { stack: StackInfo; run: Ru
           <span>
             {runActive(run) && run!.doc === stack.doc
               ? `step ${run!.step}/${run!.steps}`
-              : w
+              : usableWeights(w)
                 ? `${fullCount(w.steps)} steps on ${w.dataset}`
                 : "untrained"}
           </span>
@@ -376,7 +393,7 @@ function TrainPanel({ doc, stack, run, onStack, onRun, onError }: Parameters<typ
         ) : (
           <>
             <button className="btn primary" disabled={Boolean(stack.busy)} onClick={() => send(false)}>
-              ▶ {w ? "Continue training" : "Train"}
+              ▶ {usableWeights(w) ? "Continue training" : "Train"}
             </button>
             {w && (
               <button className="btn" disabled={Boolean(stack.busy)} title="Move the saved weights to the trash and start from random ones" onClick={() => send(true)}>
@@ -403,7 +420,11 @@ function TrainPanel({ doc, stack, run, onStack, onRun, onError }: Parameters<typ
           <>
             Saved weights: <b>{fullCount(w.steps)} steps</b> on {w.dataset}
             {w.val_loss != null && <>, validation loss {w.val_loss.toFixed(3)}</>}.
-            {w.matches_graph === false && (
+            {w.unusable && <div className="callout info">{sentence(w.unusable)}</div>}
+            {!w.unusable && w.matches_tokenizer === false && (
+              <div className="callout info">The tokenizer changed. Training starts from random weights.</div>
+            )}
+            {usableWeights(w) && w.matches_graph === false && (
               <div className="callout info">The graph changed since: layers that changed start from random weights.</div>
             )}
           </>
@@ -685,6 +706,10 @@ function GeneratePanel({ doc, stack, onError }: Parameters<typeof StackPanel>[0]
         token is sampled, appended, and the model runs again.
       </p>
       {!w && <div className="callout info">Untrained: with random weights every token is about equally likely, so the text is noise. Train first.</div>}
+      {w?.unusable && <div className="callout info">{sentence(w.unusable)}</div>}
+      {!w?.unusable && w?.matches_tokenizer === false && (
+        <div className="callout info">The tokenizer changed. Generation uses random weights until you train it.</div>
+      )}
       <label className="field">
         <span className="field-name">prompt</span>
         <textarea rows={2} value={prompt} onChange={(e) => setPrompt(e.target.value)} />

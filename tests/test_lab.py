@@ -116,7 +116,7 @@ def test_train_save_weights_and_generate(tmp_path):
     assert last["loss"] < first["loss"] - 0.2 and run.samples  # below a uniform guess over 13 tokens
     meta = lab.weights_meta(doc)
     assert meta["steps"] == 60 and meta["dataset"] == "addition"
-    assert (tmp_path / "weights" / f"{doc}.pt").is_file()
+    assert (tmp_path / "weights" / f"{doc}.safetensors").is_file()
     assert {"training", "weights"} <= {e["type"] for e in events}
 
     out = lab.generate(doc, "37+45=", max_new_tokens=4, temperature=0, seed=1)
@@ -147,11 +147,11 @@ def test_weights_follow_their_graph(tmp_path):
     weights = tmp_path / "weights"
 
     ws.rename_document(doc, "Adder Two")
-    assert (weights / "adder-two.pt").is_file() and not (weights / "adder.pt").exists()
+    assert (weights / "adder-two.safetensors").is_file() and not (weights / "adder.safetensors").exists()
     copy = ws.duplicate_document("adder-two")
-    assert (weights / f"{copy.id}.pt").is_file() and (weights / "adder-two.pt").is_file()
+    assert (weights / f"{copy.id}.safetensors").is_file() and (weights / "adder-two.safetensors").is_file()
     trash = ws.delete_document("adder-two")
-    assert not (weights / "adder-two.pt").exists()
+    assert not (weights / "adder-two.safetensors").exists()
     ws.restore_from_trash(trash.name)
     assert lab.weights_meta("adder-two")["steps"] == 5
 
@@ -298,3 +298,109 @@ def test_attention_heatmap_reads_every_layer_and_head(tmp_path):
     assert "Layer 2 head 2" in out and "UNTRAINED" in out and "tokens back" in out
     with pytest.raises(Exception, match="fused"):
         asyncio.run(mcp.call_tool("attention", {"prompt": "1+2=3", "graph": "fused"}))
+
+
+def test_training_checks_causality_then_learns_from_every_position(tmp_path):
+    from torch import nn
+
+    from nndesigner.lab import _mixes_positions_in_training
+
+    ws = Workspace(tmp_path)
+    lab = get_lab(ws)
+
+    def ready(name, edit):
+        tiny_llama(ws, name)
+        lab.set_tokenizer(name, "char", dataset="addition", fit_model=True)  # rebuilds from the template
+        edit(name)
+        return name
+
+    # Attention without its mask sees later tokens: refused before any training
+    leaky = ready("leaky", lambda d: (ws.remove("masked", "Attention", d, "user"),
+                                      ws.connect("scores", "attn_weights", None, "Attention", d, "user")))
+    run = lab.start(leaky, QUICK)
+    run.thread.join(120)
+    assert run.status == "failed" and "causal" in run.error
+
+    # An edited graph (one layer renamed) still learns from every position of every sequence
+    renamed = ready("renamed", lambda d: ws.rename("norm", "final_norm", None, d, "user"))
+    lab.start(renamed, {**QUICK, "steps": 150, "eval_every": 50})
+    run = finish(lab)
+    val = next(p["val_loss"] for p in reversed(run.history) if "val_loss" in p)
+    assert val < 2.0 and "last token" not in run.message  # last-position-only training reached 2.25 here
+
+    # BatchNorm mixes positions while training, which an eval-mode check cannot see
+    assert _mixes_positions_in_training(nn.Sequential(nn.Embedding(13, 8), nn.BatchNorm1d(8)))
+    assert not _mixes_positions_in_training(GraphModule(ws.get(renamed).graph))
+
+
+def run_messages(ws):
+    """Every message a training run shows while it goes, as the canvas sees them."""
+    seen = []
+    ws.subscribe(lambda e: e.get("type") == "training" and seen.append(e["run"]["message"]))
+    return seen
+
+
+def test_weights_belong_to_their_tokenizer(tmp_path):
+    ws = Workspace(tmp_path)
+    lab = get_lab(ws)
+    doc = tiny_llama(ws)
+    lab.set_tokenizer(doc, "char", dataset="addition", fit_model=True)
+    lab.start(doc, QUICK)
+    finish(lab)
+    assert lab.stack(doc)["weights"]["matches_tokenizer"]
+
+    # Same characters in another order: same vocabulary size, but every id means something else
+    chars = ws.get(doc).graph.meta["tokenizer"]["chars"]
+    ws.edit(doc, "user", "shuffle", lambda g: g.meta["tokenizer"].__setitem__("chars", chars[::-1]))
+    assert lab.stack(doc)["weights"]["matches_tokenizer"] is False
+    out = lab.generate(doc, "1+2=", max_new_tokens=2, seed=0)
+    assert not out["trained"] and "tokenizer changed" in out["note"]
+    shown = run_messages(ws)
+    lab.start(doc, {**QUICK, "steps": 5})
+    finish(lab)
+    assert any("because the tokenizer changed" in m for m in shown) and lab.weights_meta(doc)["steps"] == 5
+
+
+def test_old_format_weights(tmp_path, monkeypatch):
+    import json
+
+    from safetensors.torch import load_file
+
+    import nndesigner.lab as lab_module
+
+    ws = Workspace(tmp_path)
+    lab = get_lab(ws)
+    doc = tiny_llama(ws)
+    lab.set_tokenizer(doc, "char", dataset="addition", fit_model=True)
+    lab.start(doc, QUICK)
+    finish(lab)
+
+    # Turn the checkpoint into the old format: a pickled state dict beside a JSON note
+    weights = tmp_path / "weights"
+    meta = lab.weights_meta(doc)
+    torch.save(load_file(weights / f"{doc}.safetensors"), weights / f"{doc}.pt")
+    (weights / f"{doc}.json").write_text(json.dumps(meta), encoding="utf-8")
+    (weights / f"{doc}.safetensors").unlink()
+
+    # A PyTorch that loads them safely still uses them
+    monkeypatch.setattr(lab_module, "_legacy_checkpoint_supported", lambda version: True)
+    assert lab.generate(doc, "1+2=", max_new_tokens=2, seed=0)["trained"]
+    assert "unusable" not in lab.stack(doc)["weights"]
+
+    # One that cannot: they are reported, not loaded, and nothing fails
+    monkeypatch.setattr(lab_module, "_legacy_checkpoint_supported", lambda version: False)
+    lab._models.clear()
+    assert "old .pt format" in lab.stack(doc)["weights"]["unusable"]
+    out = lab.generate(doc, "1+2=", max_new_tokens=2, seed=0)
+    assert not out["trained"] and "old .pt format" in out["note"]
+    with pytest.raises(LabError, match="old .pt format"):
+        lab.weights_state(doc)
+
+    # Training again saves the new format and moves the old files to the trash
+    shown = run_messages(ws)
+    lab.start(doc, {**QUICK, "steps": 5})
+    finish(lab)
+    assert any(m.startswith("starting from random weights: these weights are in the old .pt format") for m in shown)
+    assert (weights / f"{doc}.safetensors").is_file() and not (weights / f"{doc}.pt").exists()
+    assert sorted(p.suffix for p in (tmp_path / "trash").glob("*.old-format-weights.*")) == [".json", ".pt"]
+    assert "unusable" not in lab.stack(doc)["weights"] and lab.weights_meta(doc)["steps"] == 5

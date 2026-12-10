@@ -11,7 +11,6 @@ The Python client (``nndesigner.connect``) uses the same API; it sends
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 from pathlib import Path
 from typing import Any
@@ -251,19 +250,18 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
 
     # ----- trained weights, for the Python client --------------------------
     async def weights(request: Request) -> Response:
-        """The graph's trained weights as a PyTorch state dict (torch.save bytes)."""
+        """The graph's trained weights in safetensors format (no pickle, so loading them runs no code)."""
         bad = refuse(request)
         if bad:
             return bad
-        import torch
+        from safetensors.torch import save
 
         def read() -> bytes | None:
             state = lab.weights_state(request.path_params["doc_id"])
             if state is None:
                 return None
-            buf = io.BytesIO()
-            torch.save(state, buf)
-            return buf.getvalue()
+            # tied weights share memory, which safetensors does not store
+            return save({k: v.detach().clone().contiguous() for k, v in state.items()})
 
         try:
             data = await anyio.to_thread.run_sync(read)

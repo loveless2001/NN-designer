@@ -11,7 +11,7 @@ The full stack, top to bottom:
 Training runs in a background thread, one run per workspace, and reports
 progress as workspace events ("training"), so the canvas draws the loss curve
 live and an agent can poll its status. Weights live in
-``<root>/weights/<graph>.pt`` beside a JSON note of what was trained on what,
+``<root>/weights/<graph>.safetensors`` with metadata about the training run,
 and follow their graph when it is renamed, duplicated, deleted or restored.
 """
 from __future__ import annotations
@@ -28,6 +28,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from packaging.version import InvalidVersion, Version
+from safetensors import SafetensorError, safe_open
+
 from .datasets import BUILTINS, Datasets, DatasetError
 from .graph import Graph
 from .ops import human_count
@@ -38,6 +41,7 @@ from .tokenizer import KINDS, Tokenizer, TokenizerError, fit, from_config, is_fi
 TRAIN_LIMIT = 100_000_000  # parameters; bigger models need resize_model before training here
 GENERATE_LIMIT = 300_000_000
 WEIGHTS_FORMAT = "nndesigner-weights"
+WEIGHTS_SUFFIX = ".safetensors"
 MAX_HISTORY_POINTS = 1000
 
 
@@ -223,6 +227,42 @@ def _init_weights(model) -> None:
                 nn.init.zeros_(m.bias)
 
 
+def _check_causal(model, block: int, vocab: int) -> None:
+    """Check that a prefix's logits agree with its logits in a longer input."""
+    import torch
+
+    gen = torch.Generator().manual_seed(0)
+    ids = torch.randint(vocab, (2, block), generator=gen)
+    model.eval()
+    with torch.inference_mode():
+        full = model(ids)
+        for length in sorted({1, block // 2, block - 1}):
+            prefix = model(ids[:, :length])
+            if prefix.shape != full[:, :length].shape or not torch.allclose(
+                prefix, full[:, :length], atol=1e-4, rtol=1e-4,
+            ):
+                raise LabError("next-token training needs causal logits: a token's prediction changed when "
+                               "later tokens were removed. Check the attention masks and other sequence layers.")
+
+
+def _mixes_positions_in_training(model) -> bool:
+    """BatchNorm normalizes with statistics of the whole batch and sequence while
+    training, so a token's output depends on later tokens then, though not in the
+    eval-mode check above."""
+    from torch import nn
+    return any(isinstance(m, nn.modules.batchnorm._BatchNorm) for m in model.modules())
+
+
+def _legacy_checkpoint_supported(version: str) -> bool:
+    try:
+        installed = Version(version)
+    except InvalidVersion:
+        return False
+    # PyTorch advisories GHSA-63cw-57p8-fm3p and GHSA-v32g-mr63-3j83.
+    return (not installed.is_prerelease and installed >= Version("2.10")
+            and not Version("2.14") <= installed < Version("2.15"))
+
+
 def load_compatible(model, state: dict) -> tuple[int, int]:
     """Load the tensors whose names and shapes still match; returns (loaded, total)."""
     own = model.state_dict()
@@ -237,83 +277,125 @@ class Lab:
         self.datasets = Datasets(ws.root)
         self.run: Run | None = None
         self._runs = 0
-        self._lock = threading.RLock()
         self._memory: dict[str, tuple[dict, dict]] = {}  # weights of a workspace without a folder
         self._models: dict[str, tuple[tuple, Any, dict | None, str]] = {}
         self._encoded: dict[tuple, Any] = {}
         ws.subscribe(self._on_event)
 
     # ----- weights on disk ----------------------------------------------
-    def _paths(self, doc_id: str, folder: str = "weights", stem: str | None = None) -> tuple[Path, Path]:
+    def _paths(self, doc_id: str, folder: str = "weights", stem: str | None = None) -> tuple[Path, Path, Path]:
         assert self.ws.root is not None
         base = self.ws.root / folder
         stem = stem or doc_id
-        return base / f"{stem}.pt", base / f"{stem}.json"
+        return base / f"{stem}{WEIGHTS_SUFFIX}", base / f"{stem}.pt", base / f"{stem}.json"
 
     def weights_meta(self, doc_id: str) -> dict | None:
         if self.ws.root is None:
             hit = self._memory.get(doc_id)
             return copy.deepcopy(hit[1]) if hit else None
-        _, note = self._paths(doc_id)
-        if not note.is_file():
-            return None
+        weights, _, note = self._paths(doc_id)
         try:
-            meta = json.loads(note.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if weights.is_file():
+                with safe_open(weights, framework="pt", device="cpu") as checkpoint:
+                    meta = json.loads((checkpoint.metadata() or {}).get(WEIGHTS_FORMAT, "null"))
+            else:
+                meta = json.loads(note.read_text(encoding="utf-8"))
+        except (OSError, ValueError, SafetensorError):
             return None
         return meta if isinstance(meta, dict) and meta.get("format") == WEIGHTS_FORMAT else None
 
-    def _load_state(self, doc_id: str) -> dict | None:
+    def _unusable(self, doc_id: str) -> str | None:
+        """Why the saved weights cannot be loaded here, or None: weights in the
+        old .pt format need a PyTorch that loads them safely."""
+        if self.ws.root is None:
+            return None
+        weights, legacy, _ = self._paths(doc_id)
+        if weights.is_file() or not legacy.is_file():
+            return None
         import torch
+        if _legacy_checkpoint_supported(torch.__version__):
+            return None
+        return (f"these weights are in the old .pt format, which PyTorch {torch.__version__.split('+')[0]} "
+                "cannot load safely; use PyTorch 2.10-2.13 or 2.15+ to load them, or train again to save "
+                "them in the new format")
+
+    def _load_state(self, doc_id: str) -> dict | None:
+        from safetensors.torch import load_file
+
         if self.ws.root is None:
             hit = self._memory.get(doc_id)
             return hit[0] if hit else None
-        pt, _ = self._paths(doc_id)
-        if not pt.is_file():
+        weights, legacy, _ = self._paths(doc_id)
+        if weights.is_file():
+            return load_file(weights, device="cpu")
+        if not legacy.is_file():
             return None
-        # weights_only: a weights file can come from anywhere, so never unpickle code from it
-        state = torch.load(pt, map_location="cpu", weights_only=True)
+        import torch
+
+        if not _legacy_checkpoint_supported(torch.__version__):
+            raise LabError("this PyTorch version cannot safely load legacy .pt checkpoints. "
+                           "Use a patched release (2.10–2.13 or 2.15+) or start with fresh weights.")
+        state = torch.load(legacy, map_location="cpu", weights_only=True)
         return state if isinstance(state, dict) else None
 
     def _save_state(self, doc_id: str, model, meta: dict) -> None:
-        import torch
-        state = {k: v.detach().to("cpu").contiguous() for k, v in model.state_dict().items()}
+        from safetensors.torch import save_file
+
+        # Copy tied tensors into independent storage for the checkpoint.
+        state = {k: v.detach().to("cpu", copy=True).contiguous() for k, v in model.state_dict().items()}
         if self.ws.root is None:
             self._memory[doc_id] = (state, meta)
         else:
-            pt, note = self._paths(doc_id)
-            pt.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(state, pt.with_name(pt.name + ".tmp"))
-            os.replace(pt.with_name(pt.name + ".tmp"), pt)
-            note.with_name(note.name + ".tmp").write_text(json.dumps(meta, indent=1), encoding="utf-8")
-            os.replace(note.with_name(note.name + ".tmp"), note)
+            weights, _, _ = self._paths(doc_id)
+            weights.parent.mkdir(parents=True, exist_ok=True)
+            temp = weights.with_suffix(".tmp")
+            try:
+                save_file(state, temp, metadata={WEIGHTS_FORMAT: json.dumps(meta)})
+                os.replace(temp, weights)
+            finally:
+                temp.unlink(missing_ok=True)
+            _, legacy, note = self._paths(doc_id)
+            if legacy.is_file() or note.is_file():  # replaced by the new file: keep the old ones in the trash
+                stem = f"{doc_id}-{time.strftime('%Y%m%d-%H%M%S')}.old-format-weights"
+                self._move((legacy, note), self._paths(doc_id, "trash", stem)[1:])
         self._models.pop(doc_id, None)
         self.ws._emit({"type": "weights", "doc": doc_id})
 
-    def _move(self, src: tuple[Path, Path], dst: tuple[Path, Path], keep: bool = False) -> None:
+    def _move(self, src: tuple[Path, ...], dst: tuple[Path, ...], keep: bool = False) -> None:
         for a, b in zip(src, dst):
-            if a.is_file():
+            if a != b and a.is_file():
                 b.parent.mkdir(parents=True, exist_ok=True)
                 (shutil.copy2 if keep else shutil.move)(a, b)
 
     def weights_state(self, doc_id: str | None) -> dict | None:
         """The saved weights of a graph (a state dict on the CPU), or None."""
         doc = self.ws.get(doc_id)
-        return self._load_state(doc.id) if self.weights_meta(doc.id) else None
+        if not self.weights_meta(doc.id):
+            return None
+        unusable = self._unusable(doc.id)
+        if unusable:
+            raise LabError(unusable)
+        return self._load_state(doc.id)
 
     def forget_weights(self, doc_id: str, author: str = "user") -> str | None:
         """Move a graph's weights to the trash (training starts over from random)."""
-        with self._lock:
+        with self.ws.lock:
             if self.ws.root is None:
                 return "forgotten" if self._memory.pop(doc_id, None) else None
             src = self._paths(doc_id)
-            if not src[0].is_file():
+            checkpoint = next((path for path in src[:2] if path.is_file()), None)
+            if checkpoint is None:
                 return None
-            stem = f"{doc_id}-{time.strftime('%Y%m%d-%H%M%S')}.weights"
-            self._move(src, self._paths(doc_id, "trash", stem))
+            stem = f"{doc_id}-{time.strftime('%Y%m%d-%H%M%S')}.forgotten-weights"
+            trash = self._paths(doc_id, "trash", stem)
+            index = 2
+            while any(path.exists() for path in trash):
+                trash = self._paths(doc_id, "trash", f"{stem}-{index}")
+                index += 1
+            self._move(src, trash)
             self._models.pop(doc_id, None)
             self.ws._emit({"type": "weights", "doc": doc_id, "author": author})
-            return f"trash/{stem}.pt"
+            return f"trash/{trash[src.index(checkpoint)].name}"
 
     def _on_event(self, ev: dict) -> None:
         kind, doc = ev.get("type"), ev.get("doc")
@@ -409,7 +491,7 @@ class Lab:
     # ----- training ------------------------------------------------------
     def start(self, doc_id: str | None, settings: dict | None = None, fresh: bool = False,
               author: str = "user") -> Run:
-        with self._lock:
+        with self.ws.lock:
             if self.run and self.run.active:
                 raise LabError(f"a training run on {self.run.doc_id} is in progress (step {self.run.step}); "
                                "stop it first")
@@ -438,10 +520,11 @@ class Lab:
             return run
 
     def stop(self) -> Run | None:
-        run = self.run
-        if run and run.active:
-            run.stop.set()
-        return run
+        with self.ws.lock:
+            run = self.run
+            if run and run.active:
+                run.stop.set()
+            return run
 
     def status(self, history: bool = True) -> dict | None:
         return self.run.summary(history) if self.run else None
@@ -458,13 +541,16 @@ class Lab:
     def _train(self, run: Run, graph: Graph, inference: Inference, lm: LMInfo, fresh: bool) -> None:
         try:
             self._train_inner(run, graph, inference, lm, fresh)
-            if run.status == "running":
-                run.status = "done"
         except (LabError, TokenizerError, DatasetError, EditError) as e:
-            run.status, run.error = "failed", str(e)
+            error = str(e)
         except Exception as e:  # PyTorch errors (out of memory, shape bugs): report, don't crash the server
-            run.status, run.error = "failed", f"{type(e).__name__}: {e}"
-        finally:
+            error = f"{type(e).__name__}: {e}"
+        else:
+            error = None
+        with self.ws.lock:
+            run.error = error
+            stopped = run.deleted or (run.stop.is_set() and run.step < run.config["steps"])
+            run.status = "failed" if error is not None else "stopped" if stopped else "done"
             run.ended = time.time()
             self._emit_run(run, force=True)
 
@@ -486,15 +572,18 @@ class Lab:
             tok = fit(tcfg["kind"], text, tcfg.get("vocab_size"))
             _check_vocab(tok, lm)
             new_cfg = {**tok.to_dict(), "dataset": cfg["dataset"]}
-            self.ws.edit(run.doc_id, run.author, f"tokenizer learned {tok.vocab_size} tokens from {cfg['dataset']}",
-                         lambda g: g.meta.__setitem__("tokenizer", new_cfg))
-            tcfg = new_cfg
+            with self.ws.lock:
+                if run.stop.is_set():
+                    return
+                self.ws.edit(run.doc_id, run.author, f"tokenizer learned {tok.vocab_size} tokens from {cfg['dataset']}",
+                             lambda g: g.meta.__setitem__("tokenizer", new_cfg))
         else:
             tok = from_config(tcfg)
             _check_vocab(tok, lm)
         run.tokenizer = tok.describe()
+        tokenizer = tok.checkpoint_config()
 
-        key = (cfg["dataset"], json.dumps(tok.to_dict(), sort_keys=True), len(text))
+        key = (cfg["dataset"], json.dumps(tokenizer, sort_keys=True), hashlib.sha256(text.encode("utf-8")).digest())
         ids = self._encoded.get(key)
         if ids is None:
             run.message = "tokenizing the dataset"
@@ -511,14 +600,24 @@ class Lab:
         run.device = device
         torch.manual_seed(cfg["seed"])
         model = GraphModule(graph, inference)
-        prior = None if fresh else self.weights_meta(run.doc_id)
-        state = self._load_state(run.doc_id) if prior else None
+        _check_causal(model, block, tok.vocab_size)
+        graph_fingerprint = fingerprint(graph)
+        # Every position predicts its next token, unless BatchNorm lets positions
+        # see later ones while training: then only each sequence's last position.
+        last_only = _mixes_positions_in_training(model)
+        with self.ws.lock:
+            if run.stop.is_set():
+                return
+            prior = None if fresh else self.weights_meta(run.doc_id)
+            unusable = self._unusable(run.doc_id) if prior is not None else None
+            compatible_tokenizer = prior is not None and prior.get("tokenizer") == tokenizer
+            state = self._load_state(run.doc_id) if compatible_tokenizer and not unusable else None
+            if fresh:
+                self.forget_weights(run.doc_id, run.author)
         done_before = 0
-        if fresh:
-            self.forget_weights(run.doc_id, run.author)
         if state is not None:
             loaded, total = load_compatible(model, state)
-            same = prior.get("fingerprint") == fingerprint(graph) and prior.get("tokenizer") == tok.to_dict()
+            same = prior.get("fingerprint") == graph_fingerprint
             done_before = int(prior.get("steps") or 0) if same else 0
             if loaded == 0:
                 _init_weights(model)
@@ -529,7 +628,12 @@ class Lab:
                 run.message = f"continuing from {done_before:,} trained steps" if done_before else "continuing"
         else:
             _init_weights(model)
-            run.message = "starting from random weights"
+            run.message = (f"starting from random weights: {unusable}" if unusable
+                           else "starting from random weights because the tokenizer changed"
+                           if prior is not None and not compatible_tokenizer else "starting from random weights")
+        if last_only:
+            run.message += ("; BatchNorm mixes positions while training, so only the last token of each "
+                            "sequence is trained")
         model.to(device).train()
         run.params = sum(p.numel() for p in model.parameters())
 
@@ -548,13 +652,15 @@ class Lab:
         gen = torch.Generator().manual_seed(cfg["seed"])
 
         def batch(source):
-            starts = torch.randint(0, len(source) - block - 1, (cfg["batch_size"],), generator=gen)
+            starts = torch.randint(0, len(source) - block, (cfg["batch_size"],), generator=gen)
             x = torch.stack([source[s:s + block] for s in starts.tolist()])
             y = torch.stack([source[s + 1:s + 1 + block] for s in starts.tolist()])
             return x.to(device), y.to(device)
 
         def loss_of(x, y):
             logits = model(x)
+            if last_only:  # the target is outside the input, so batch statistics cannot leak it
+                return F.cross_entropy(logits[:, -1, :], y[:, -1])
             return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), y.reshape(-1))
 
         @torch.no_grad()
@@ -576,7 +682,6 @@ class Lab:
         t0, seen = time.perf_counter(), 0
         for step in range(1, steps + 1):
             if run.stop.is_set():
-                run.status = "stopped"
                 break
             for group in opt.param_groups:
                 group["lr"] = lr_at(step)
@@ -602,29 +707,31 @@ class Lab:
             run.step = step
             self._emit_run(run)
 
-        if run.deleted or run.step == 0:
+        if run.step == 0:
             return
         model.eval()
         last = run.history[-1]
         val = next((p["val_loss"] for p in reversed(run.history) if "val_loss" in p), None)
         old = (prior or {}) if done_before else {}
         meta = {
-            "format": WEIGHTS_FORMAT, "version": 1, "fingerprint": fingerprint(graph), "tokenizer": tok.to_dict(),
+            "format": WEIGHTS_FORMAT, "version": 2, "fingerprint": graph_fingerprint, "tokenizer": tokenizer,
             "steps": done_before + run.step, "dataset": cfg["dataset"], "block_size": block,
             "loss": last["loss"], "val_loss": val, "params": run.params, "saved": time.time(),
             "history": _thin((old.get("history") or []) + run.history, 400),
             "runs": (old.get("runs") or []) + [{"dataset": cfg["dataset"], "steps": run.step, "loss": last["loss"],
                                                "val_loss": val, "ended": time.time()}],
         }
-        self._save_state(run.doc_id, model, meta)
-        run.message = f"saved weights after {done_before + run.step:,} steps"
+        with self.ws.lock:
+            if not run.deleted:
+                self._save_state(run.doc_id, model, meta)
+                run.message = f"saved weights after {done_before + run.step:,} steps"
 
     # ----- generation ----------------------------------------------------
-    def _model_for(self, doc: Document) -> tuple[Any, dict | None, str]:
+    def _model_for(self, doc: Document, tokenizer: dict) -> tuple[Any, dict | None, str]:
         from .compile import GraphModule
         meta = self.weights_meta(doc.id)
         fp = fingerprint(doc.graph)
-        key = (fp, (meta or {}).get("saved"))
+        key = (fp, tokenizer, (meta or {}).get("saved"))
         hit = self._models.get(doc.id)
         if hit and hit[0] == key:
             return hit[1], hit[2], hit[3]
@@ -633,7 +740,13 @@ class Lab:
                            "resize the model first")
         model = GraphModule(doc.graph, doc.inference).eval()
         note = ""
-        state = self._load_state(doc.id) if meta else None
+        unusable = self._unusable(doc.id) if meta is not None else None
+        if unusable:
+            note, meta = f"{unusable}; until then generation uses random weights", None
+        elif meta is not None and meta.get("tokenizer") != tokenizer:
+            note = "the tokenizer changed since training, so generation is using random weights"
+            meta = None
+        state = self._load_state(doc.id) if meta is not None else None
         if state is not None:
             loaded, total = load_compatible(model, state)
             if loaded < total:
@@ -657,12 +770,12 @@ class Lab:
             raise LabError("top_k must be at least 1")
         if top_p is not None and not 0 < top_p <= 1:
             raise LabError("top_p must be in (0, 1]")
-        doc = self.ws.get(doc_id)
-        if not doc.editable:
-            raise LabError(f"{doc.id!r} is a read-only structure view")
-        tok, lm = self.tokenizer(doc)
-        with self._lock:
-            model, meta, note = self._model_for(doc)
+        with self.ws.lock:
+            doc = self.ws.get(doc_id)
+            if not doc.editable:
+                raise LabError(f"{doc.id!r} is a read-only structure view")
+            tok, lm = self.tokenizer(doc)
+            model, meta, note = self._model_for(doc, tok.checkpoint_config())
         ids = tok.encode(prompt) if prompt else []
         if not ids:
             try:
@@ -729,8 +842,8 @@ class Lab:
         limit = min(max_tokens, lm.max_len or max_tokens)
         cut = len(ids) - limit
         ids = ids[:limit]
-        with self._lock:
-            model, meta, note = self._model_for(doc)
+        with self.ws.lock:
+            model, meta, note = self._model_for(doc, tok.checkpoint_config())
 
         me = threading.get_ident()
         calls: list[tuple[str, Any]] = []
@@ -787,9 +900,11 @@ class Lab:
         tinfo: dict[str, Any] = {"kind": tcfg["kind"], "fitted": is_fitted(tcfg), "set": "tokenizer" in doc.graph.meta,
                                  "dataset": tcfg.get("dataset"), "repo": tcfg.get("repo"),
                                  "vocab_size": tcfg.get("vocab_size")}
+        tokenizer = None
         if tinfo["fitted"]:
             try:
                 tok = from_config(tcfg)
+                tokenizer = tok.checkpoint_config()
                 tinfo.update(vocab_size=tok.vocab_size, describe=tok.describe(),
                              fits=tok.vocab_size <= lm.vocab)
             except TokenizerError as e:
@@ -801,7 +916,8 @@ class Lab:
         except LabError:
             out["training"] = training_config({}, None, lm)
         meta = self.weights_meta(doc.id)
-        out["weights"] = _weights_summary(meta, fingerprint(doc.graph))
+        out["weights"] = _weights_summary(meta, fingerprint(doc.graph), tokenizer,
+                                          self._unusable(doc.id) if meta else None)
         run = self.run
         out["run"] = run.summary() if run and run.doc_id == doc.id else None
         out["busy"] = run.doc_id if run and run.active and run.doc_id != doc.id else None
@@ -885,13 +1001,18 @@ def _call_label(path: str, i: int, n: int) -> str:
     return f"Call {i + 1}"
 
 
-def _weights_summary(meta: dict | None, fp: str | None = None) -> dict | None:
+def _weights_summary(meta: dict | None, fp: str | None = None, tokenizer: dict | None = None,
+                     unusable: str | None = None) -> dict | None:
     if not meta:
         return None
     keys = ("steps", "dataset", "loss", "val_loss", "block_size", "params", "saved", "history", "runs")
     out = {k: meta.get(k) for k in keys}
     if fp is not None:
         out["matches_graph"] = meta.get("fingerprint") == fp
+    if tokenizer is not None:
+        out["matches_tokenizer"] = meta.get("tokenizer") == tokenizer
+    if unusable:
+        out["unusable"] = unusable
     return out
 
 
@@ -936,7 +1057,8 @@ def _sample(model, ids: list[int], n: int, block: int, device: str, temperature:
 
 def get_lab(ws: Workspace) -> Lab:
     """The workspace's lab (one per workspace, shared by the MCP tools and the canvas)."""
-    lab = getattr(ws, "_lab", None)
-    if lab is None:
-        lab = ws._lab = Lab(ws)
-    return lab
+    with ws.lock:
+        lab = getattr(ws, "_lab", None)
+        if lab is None:
+            lab = ws._lab = Lab(ws)
+        return lab

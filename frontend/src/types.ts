@@ -229,6 +229,9 @@ export interface WeightsInfo {
   saved: number;
   history: TrainPoint[];
   matches_graph?: boolean;
+  matches_tokenizer?: boolean;
+  /** Why these weights cannot be loaded here (old .pt format on an unpatched PyTorch). */
+  unusable?: string;
 }
 
 export interface TokenizerInfo {
