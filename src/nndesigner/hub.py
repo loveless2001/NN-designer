@@ -320,6 +320,7 @@ def build_import(repo_id: str, card: dict, config: dict | None, tensors: dict[st
         t = TEMPLATES[template_id]
         graph.meta["source"] = {"type": "huggingface", "repo": repo_id, "url": card.get("url"),
                                 "revision": card.get("sha"), "template": template_id}
+        graph.meta["tokenizer"] = {"kind": "huggingface", "repo": repo_id}
         graph.meta["papers"] = ([{"title": f"arXiv {u.rsplit('/', 1)[-1]} (from the model card)", "url": u}
                                  for u in card.get("papers", [])] + t.papers)
         inf = infer(graph)

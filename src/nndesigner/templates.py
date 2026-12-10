@@ -174,6 +174,59 @@ def _resnet(o: dict) -> Graph:
     return g
 
 
+def _heads(o: dict) -> tuple[int, int, int]:
+    """(n_heads, n_kv_heads, head_dim), checked so the explicit layers line up."""
+    h, d = o["n_heads"], o["d_model"]
+    kv = o.get("n_kv_heads") or h
+    if h % kv:
+        raise TemplateError(f"n_heads={h} must be a multiple of n_kv_heads={kv}")
+    hd = o.get("head_dim") or None
+    if hd is None:
+        if d % h:
+            raise TemplateError(f"d_model={d} is not divisible by n_heads={h}; change one or set head_dim")
+        hd = d // h
+    return h, kv, hd
+
+
+def _attention(root: Graph, b: "_B", nid: str, src: str, o: dict, *, rope_theta: float | None,
+               qkv_bias: bool, out_bias: bool, dropout: float) -> str:
+    """Self-attention as one SelfAttention layer (attention='fused'), or as a block
+    whose every step is a layer you can inspect (attention='explicit')."""
+    h, kv, hd = _heads(o)
+    if o.get("attention", "explicit") == "fused":
+        return b(nid, "SelfAttention", src, n_heads=h, n_kv_heads=kv if kv != h else None,
+                 head_dim=o.get("head_dim"), rope=rope_theta is not None or None,
+                 rope_theta=rope_theta if rope_theta not in (None, 10000.0) else None,
+                 qkv_bias=qkv_bias or None, out_bias=out_bias or None, dropout=dropout or None)
+    if o.get("attention") not in (None, "explicit"):
+        raise TemplateError(f"attention must be 'explicit' or 'fused', got {o['attention']!r}")
+    if "Attention" not in root.blocks:
+        _, a = _block(root, "Attention")
+        # Same layer names as SelfAttention, so the weights are interchangeable.
+        a("q_proj", "Linear", "x", out_features=h * hd, bias=qkv_bias)
+        a("k_proj", "Linear", "x", out_features=kv * hd, bias=qkv_bias)
+        a("v_proj", "Linear", "x", out_features=kv * hd, bias=qkv_bias)
+        q = a("q", "SplitHeads", "q_proj", n_heads=h)
+        k = a("k", "SplitHeads", "k_proj", n_heads=kv)
+        v = a("v", "SplitHeads", "v_proj", n_heads=kv)
+        if rope_theta is not None:
+            theta = rope_theta if rope_theta != 10000.0 else None
+            q = a("q_rot", "RoPE", q, theta=theta)
+            k = a("k_rot", "RoPE", k, theta=theta)
+        if kv != h:
+            k = a("k_all", "RepeatKV", k, repeats=h // kv)
+            v = a("v_all", "RepeatKV", v, repeats=h // kv)
+        a("scores", "MatMul", q, k, transpose_b=True, scale=True)
+        a("masked", "CausalMask", "scores")
+        w = a("attn_weights", "Softmax", "masked", dim=-1)
+        if dropout:
+            w = a("attn_drop", "Dropout", w, p=dropout)
+        a("mixed", "MatMul", w, v)
+        a("merged", "MergeHeads", "mixed")
+        a("o_proj", "Linear", "merged", out_features=o["d_model"], bias=out_bias)
+    return b(nid, "Block", src, block="Attention")
+
+
 def _gpt(o: dict) -> Graph:
     g = Graph("gpt")
     b = _B(g)
@@ -191,8 +244,8 @@ def _gpt(o: dict) -> Graph:
 
     _, k = _block(g, "TransformerBlock")
     k("ln_1", "LayerNorm", "x", eps=o["ln_eps"], bias=o["bias"])
-    k("attn", "SelfAttention", "ln_1", n_heads=o["n_heads"], qkv_bias=o["bias"], out_bias=o["bias"],
-      dropout=o["dropout"] or None)
+    _attention(g, k, "attn", "ln_1", o, rope_theta=None, qkv_bias=o["bias"], out_bias=o["bias"],
+               dropout=o["dropout"])
     k("res1", "Add", "x", "attn")
     k("ln_2", "LayerNorm", "res1", eps=o["ln_eps"], bias=o["bias"])
     k("mlp", "Block", "ln_2", block="MLP")
@@ -221,9 +274,8 @@ def _llama(o: dict) -> Graph:
 
     _, k = _block(g, "DecoderLayer")
     k("input_layernorm", "RMSNorm", "x", eps=o["rms_eps"])
-    k("self_attn", "SelfAttention", "input_layernorm", n_heads=o["n_heads"], n_kv_heads=o["n_kv_heads"],
-      head_dim=o["head_dim"], rope=True, rope_theta=o["rope_theta"],
-      qkv_bias=o["qkv_bias"] or None, out_bias=o["out_bias"] or None)
+    _attention(g, k, "self_attn", "input_layernorm", o, rope_theta=o["rope_theta"], qkv_bias=o["qkv_bias"],
+               out_bias=o["out_bias"], dropout=0.0)
     k("res1", "Add", "x", "self_attn")
     k("post_attention_layernorm", "RMSNorm", "res1", eps=o["rms_eps"])
     k("mlp", "Block", "post_attention_layernorm", block="MLP")
@@ -239,6 +291,8 @@ def _llama(o: dict) -> Graph:
 # ---------------------------------------------------------------------------
 # catalog
 
+_ATTENTION_DOC = ("'explicit' builds attention from basic layers you can open and inspect "
+                  "(q/k/v, heads, RoPE, scores, mask, softmax); 'fused' uses one SelfAttention layer")
 _ATTENTION = _paper("Attention Is All You Need (Vaswani et al., 2017)", "https://arxiv.org/abs/1706.03762")
 
 TEMPLATES: dict[str, Template] = {t.id: t for t in [
@@ -294,12 +348,13 @@ TEMPLATES: dict[str, Template] = {t.id: t for t in [
         "gpt", "GPT (decoder-only transformer)", "language modeling",
         "GPT-2 style: learned positions, pre-LayerNorm blocks of causal self-attention and a GELU MLP.",
         {"vocab_size": 65, "context": 128, "d_model": 128, "n_layers": 4, "n_heads": 4, "d_ff": None,
-         "dropout": 0.0, "bias": True, "ln_eps": 1e-5, "tie_embeddings": True},
+         "dropout": 0.0, "bias": True, "ln_eps": 1e-5, "tie_embeddings": True, "attention": "explicit"},
         {"vocab_size": "number of tokens (65 = characters of Tiny Shakespeare)", "context": "longest sequence",
          "d_model": "width of the residual stream", "n_layers": "number of transformer blocks",
          "n_heads": "attention heads", "d_ff": "MLP hidden width (default 4 x d_model)",
          "dropout": "dropout rate", "bias": "biases in linear layers and LayerNorm",
-         "ln_eps": "LayerNorm epsilon", "tie_embeddings": "share the token embedding with the output layer"},
+         "ln_eps": "LayerNorm epsilon", "tie_embeddings": "share the token embedding with the output layer",
+         "attention": _ATTENTION_DOC},
         _gpt,
         [_ATTENTION,
          _paper("Language Models are Unsupervised Multitask Learners (Radford et al., 2019)",
@@ -314,7 +369,8 @@ TEMPLATES: dict[str, Template] = {t.id: t for t in [
         "Also covers Mistral and Qwen2 checkpoints.",
         {"vocab_size": 256, "context": 256, "d_model": 128, "n_layers": 4, "n_heads": 4, "n_kv_heads": 2,
          "head_dim": None, "d_ff": 384, "activation": "SiLU", "rms_eps": 1e-5, "rope_theta": 10000.0,
-         "tie_embeddings": True, "qkv_bias": False, "out_bias": False, "mlp_bias": False},
+         "tie_embeddings": True, "qkv_bias": False, "out_bias": False, "mlp_bias": False,
+         "attention": "explicit"},
         {"vocab_size": "number of tokens", "context": "longest sequence (informational; RoPE has no table)",
          "d_model": "width of the residual stream", "n_layers": "number of decoder layers",
          "n_heads": "query heads", "n_kv_heads": "key/value heads (< n_heads = grouped-query attention)",
@@ -322,7 +378,7 @@ TEMPLATES: dict[str, Template] = {t.id: t for t in [
          "activation": "MLP gate activation (SiLU = SwiGLU)", "rms_eps": "RMSNorm epsilon",
          "rope_theta": "RoPE base frequency", "tie_embeddings": "share the token embedding with the output layer",
          "qkv_bias": "biases on q/k/v projections (Qwen2)", "out_bias": "bias on the attention output",
-         "mlp_bias": "biases in the MLP"},
+         "mlp_bias": "biases in the MLP", "attention": _ATTENTION_DOC},
         _llama,
         [_paper("LLaMA: Open and Efficient Foundation Language Models (Touvron et al., 2023)",
                 "https://arxiv.org/abs/2302.13971"),

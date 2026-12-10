@@ -79,7 +79,7 @@ class GraphModule(nn.Module):
         for nid, kind, srcs, params, repeat in self._steps:
             ins = [env[s] for s in srcs]
             if kind == "module":
-                env[nid] = getattr(self, nid)(ins[0])
+                env[nid] = getattr(self, nid)(*ins)
             elif kind == "block":
                 mod = getattr(self, nid)
                 if repeat == 1:

@@ -152,7 +152,8 @@ export interface State {
 }
 
 export interface WsEvent {
-  type: "created" | "changed" | "layout" | "activated" | "renamed" | "deleted";
+  type: "created" | "changed" | "layout" | "activated" | "renamed" | "deleted" | "training" | "weights";
+  run?: RunInfo; // training: progress, with the new points since the last event
   doc: string;
   new?: string; // renamed: the new id
   trash?: string | null; // deleted: the trash file, for restoring
@@ -167,4 +168,122 @@ export interface ForwardResult {
   ms: number;
   params: number;
   designer_params: number;
+}
+
+// ----- the language-model stack: tokenizer, training, generation ---------
+
+export interface DatasetInfo {
+  name: string;
+  builtin: boolean;
+  description: string;
+  prompt: string;
+  chars: number;
+  distinct_chars: number;
+  preview: string;
+}
+
+export interface TrainPoint {
+  step: number;
+  loss: number;
+  lr: number;
+  val_loss?: number;
+}
+
+export interface Sample {
+  step: number;
+  prompt: string;
+  text: string;
+}
+
+export interface RunInfo {
+  id: number;
+  doc: string;
+  status: "starting" | "preparing" | "running" | "done" | "stopped" | "failed";
+  step: number;
+  steps: number;
+  dataset: string;
+  config: Record<string, number | string>;
+  loss: number | null;
+  val_loss: number | null;
+  lr: number | null;
+  message: string;
+  error: string | null;
+  device: string;
+  params: number;
+  tokenizer: string;
+  tokens_per_sec: number;
+  elapsed: number;
+  sample: Sample | null;
+  history?: TrainPoint[];
+  samples?: Sample[];
+  points?: TrainPoint[];
+}
+
+export interface WeightsInfo {
+  steps: number;
+  dataset: string;
+  loss: number;
+  val_loss: number | null;
+  block_size: number;
+  params: number;
+  saved: number;
+  history: TrainPoint[];
+  matches_graph?: boolean;
+}
+
+export interface TokenizerInfo {
+  kind: string;
+  fitted: boolean;
+  set: boolean;
+  dataset?: string | null;
+  repo?: string | null;
+  vocab_size?: number | null;
+  describe?: string;
+  fits?: boolean;
+  error?: string;
+}
+
+export interface StackInfo {
+  doc: string;
+  datasets: DatasetInfo[];
+  defaults: Record<string, number | string>;
+  docs: Record<string, string>;
+  kinds: string[];
+  lm: { input: string; output: string; vocab: number; max_len: number | null; context: number } | null;
+  reason?: string;
+  tokenizer?: TokenizerInfo;
+  training?: Record<string, number | string>;
+  weights?: WeightsInfo | null;
+  run?: RunInfo | null;
+  busy?: string | null;
+}
+
+export interface Token {
+  id: number;
+  text: string;
+}
+
+export interface GenToken extends Token {
+  prob: number;
+  top: (Token & { prob: number })[];
+}
+
+export interface GenResult {
+  prompt: Token[];
+  tokens: GenToken[];
+  text: string;
+  trained: boolean;
+  note: string;
+  tokenizer: string;
+  block_size: number;
+  weights: WeightsInfo | null;
+}
+
+export interface TokenizeResult {
+  tokens: Token[];
+  count: number;
+  chars: number;
+  tokenizer: string;
+  vocab_size: number;
+  model_vocab: number;
 }

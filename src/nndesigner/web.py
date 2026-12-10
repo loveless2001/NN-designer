@@ -19,6 +19,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from . import service
 from .graph import Graph
 from .hub import import_from_hub
+from .lab import get_lab
 from .store import Workspace
 from .templates import build_template
 
@@ -132,6 +133,64 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
     def restore(params, body):
         doc = ws.restore_from_trash(str(body["trash"]), author="user")
         return doc_view(doc.id)
+
+    # ----- the language-model stack: tokenizer, training, generation ------
+    lab = get_lab(ws)
+
+    @route("/api/graphs/{doc_id}/stack")
+    def stack(params, body):
+        return lab.stack(params["doc_id"])
+
+    @route("/api/graphs/{doc_id}/tokenizer", "POST")
+    def set_tokenizer(params, body):
+        size = body.get("vocab_size")
+        lab.set_tokenizer(params["doc_id"], str(body["kind"]), vocab_size=int(size) if size else None,
+                          dataset=body.get("dataset") or None, repo=body.get("repo") or None,
+                          fit_model=bool(body.get("fit_model")), author="user")
+        return {"stack": lab.stack(params["doc_id"]), "doc": doc_view(params["doc_id"])}
+
+    @route("/api/graphs/{doc_id}/tokenize", "POST")
+    def tokenize(params, body):
+        return lab.tokenize(params["doc_id"], str(body.get("text", ""))[:20000])
+
+    @route("/api/graphs/{doc_id}/train", "POST")
+    def train(params, body):
+        if body.get("action") == "stop":
+            lab.stop()
+        else:
+            settings = body.get("settings") or {}
+            if not isinstance(settings, dict):
+                raise ValueError("settings must be an object")
+            lab.start(params["doc_id"], settings, fresh=bool(body.get("fresh")), author="user")
+        return lab.stack(params["doc_id"])
+
+    @route("/api/training")
+    def training(params, body):
+        return {"run": lab.status()}
+
+    @route("/api/graphs/{doc_id}/generate", "POST")
+    def generate(params, body):
+        def opt(key, cast):
+            v = body.get(key)
+            return None if v in (None, "") else cast(v)
+        temperature = opt("temperature", float)
+        return lab.generate(params["doc_id"], str(body.get("prompt", "")), opt("max_new_tokens", int) or 100,
+                            0.8 if temperature is None else temperature,
+                            opt("top_k", int), opt("top_p", float), opt("seed", int))
+
+    @route("/api/graphs/{doc_id}/weights/forget", "POST")
+    def forget(params, body):
+        lab.forget_weights(params["doc_id"], author="user")
+        return lab.stack(params["doc_id"])
+
+    @route("/api/datasets")
+    def datasets(params, body):
+        return {"datasets": lab.datasets.list()}
+
+    @route("/api/datasets", "POST")
+    def add_dataset(params, body):
+        name = lab.datasets.add(str(body["name"]), str(body["text"]))
+        return {"name": name, "datasets": lab.datasets.list()}
 
     @route("/api/graphs/{doc_id}/activate", "POST")
     def activate(params, body):

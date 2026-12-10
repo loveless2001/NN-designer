@@ -1,6 +1,7 @@
 """Operations shared by the MCP tools and the canvas API."""
 from __future__ import annotations
 
+import copy
 import time
 from pathlib import Path
 
@@ -23,6 +24,9 @@ def resize_document(ws: Workspace, doc_id: str | None, options: dict, author: st
     new = build_template(tmpl["id"], {**tmpl["options"], **options}, name=doc.graph.name)
     new.meta["source"] = {**(doc.graph.meta.get("source") or {}), "resized": True}
     new.meta["papers"] = doc.graph.meta.get("papers", new.meta["papers"])
+    for key, value in doc.graph.meta.items():  # tokenizer, training settings...
+        if key not in ("source", "template", "papers"):
+            new.meta.setdefault(key, copy.deepcopy(value))
     before = doc.inference.total_params
     changes = ", ".join(f"{k}={v!r}" for k, v in options.items())
     ws.replace_graph(doc.id, new, author, f"resize: {changes}")

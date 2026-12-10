@@ -86,7 +86,7 @@ class _Emitter:
                 if not info.module.cls.startswith("nn."):
                     self.helpers_used.add(info.module.cls)
                 init.append(f"self.{nid} = {_call(info.module)}")
-                fwd.append(f"{target} = self.{nid}({args[0]})")
+                fwd.append(f"{target} = self.{nid}({', '.join(args)})")
             elif kind == "block":
                 cls = self.block_class(info.params["block"], info.inner)
                 repeat = info.params["repeat"]

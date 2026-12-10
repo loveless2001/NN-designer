@@ -84,6 +84,20 @@ export function paramSummary(node: GNode): string {
       ]
         .filter(Boolean)
         .join(" · ");
+    case "SplitHeads":
+      return `into ${p.n_heads} heads`;
+    case "MergeHeads":
+      return "heads → features";
+    case "RoPE":
+      return p.theta ? `rotate by position · θ ${p.theta}` : "rotate by position";
+    case "RepeatKV":
+      return `each kv head × ${p.repeats}`;
+    case "MatMul":
+      return p.transpose_b ? (p.scale ? "in0 · in1ᵀ / √d" : "in0 · in1ᵀ") : p.scale ? "in0 · in1 / √d" : "in0 · in1";
+    case "CausalMask":
+      return "future → −∞";
+    case "Softmax":
+      return `sums to 1 over dim ${p.dim ?? -1}`;
     case "Dropout":
       return `p = ${p.p ?? 0.1}`;
     case "Block":
@@ -105,7 +119,15 @@ export const QUICK_PARAMS: Record<string, Record<string, unknown>> = {
   Embedding: { num_embeddings: 1000, embedding_dim: 64 },
   PositionalEmbedding: { max_len: 512 },
   SelfAttention: { n_heads: 4 },
+  SplitHeads: { n_heads: 4 },
+  RepeatKV: { repeats: 2 },
+  MatMul: { transpose_b: true, scale: true },
 };
+
+/** Token text with its whitespace made visible. */
+export function tokenText(t: string): string {
+  return t.replace(/ /g, "·").replace(/\n/g, "↵").replace(/\t/g, "→") || "∅";
+}
 
 export function timeText(ts: number): string {
   return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });

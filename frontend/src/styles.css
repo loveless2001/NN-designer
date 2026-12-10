@@ -1072,3 +1072,520 @@ pre.code {
 .toast-action:hover {
   background: rgba(255, 255, 255, 0.25);
 }
+
+/* ---------- language-model stack: stage cards on the canvas ---------- */
+.stage-card {
+  width: 220px;
+  padding: 9px 12px 10px;
+  border: 1.5px dashed #94a3b8;
+  border-radius: 12px;
+  background: #f8fafc;
+  cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.stage-card:hover {
+  border-color: var(--primary);
+}
+.stage-card.selected {
+  border-style: solid;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+.stage-card.ok .stage-sub {
+  color: var(--ok);
+}
+.stage-card.warn {
+  border-color: var(--danger);
+}
+.stage-card.busy {
+  border-color: var(--primary);
+  animation: stage-pulse 1.6s ease-in-out infinite;
+}
+@keyframes stage-pulse {
+  50% {
+    box-shadow: 0 0 0 4px var(--primary-soft);
+  }
+}
+.stage-kicker {
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.stage-title {
+  margin-top: 2px;
+  font-weight: 650;
+  font-size: 13.5px;
+}
+.stage-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stage-card .react-flow__handle {
+  opacity: 0;
+}
+
+/* ---------- stack panels in the inspector ---------- */
+.stack-panel .tabs {
+  display: flex;
+  gap: 2px;
+  margin: -2px 0 10px;
+  padding: 3px;
+  background: #f1f5f9;
+  border-radius: 9px;
+}
+.stack-panel .tabs button {
+  flex: 1;
+  padding: 6px 4px;
+  border: none;
+  border-radius: 7px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.stack-panel .tabs button.on {
+  background: #fff;
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.stack-body .lead {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.stack-body h4 {
+  margin: 16px 0 6px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.stack-body .current {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 12.5px;
+}
+.stack-body .current .muted:first-child {
+  margin-right: 6px;
+}
+.stack-body textarea,
+.stack-body select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12.5px;
+  background: #fff;
+}
+.stack-body textarea {
+  font-family: var(--mono);
+  resize: vertical;
+}
+.stack-body .field textarea {
+  grid-column: 2;
+}
+.kind-list {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.kind {
+  display: flex;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 12.5px;
+}
+.kind.on {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.kind input {
+  margin-top: 2px;
+}
+.kind span {
+  display: grid;
+  gap: 2px;
+}
+.kind small {
+  color: var(--muted);
+  line-height: 1.35;
+}
+.check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 10px;
+  font-size: 12.5px;
+}
+.btn.link-btn {
+  padding: 2px 0;
+  border: none;
+  background: none;
+  color: var(--primary);
+  font-size: 12.5px;
+}
+.btn.link-btn:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+.preview {
+  max-height: 64px;
+  margin: 4px 0 12px;
+  padding: 6px 8px;
+  overflow: hidden;
+  border-radius: 7px;
+  background: #f8fafc;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  color: var(--muted);
+}
+
+/* token chips */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-bottom: 6px;
+}
+.chip {
+  display: inline-grid;
+  justify-items: center;
+  min-width: 14px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.3;
+  border: none;
+}
+.chip.c0 {
+  background: #e0e7ff;
+}
+.chip.c1 {
+  background: #fce7f3;
+}
+.chip.c2 {
+  background: #dcfce7;
+}
+.chip.c3 {
+  background: #fef3c7;
+}
+.chips.dim .chip {
+  background: #f1f5f9;
+  color: var(--muted);
+}
+.chip-id {
+  font-size: 9.5px;
+  color: var(--muted);
+}
+.chip.gen {
+  position: relative;
+  padding-bottom: 5px;
+  background: #fff;
+  border: 1px solid var(--line);
+  cursor: pointer;
+  justify-items: start;
+}
+.chip.gen.picked {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+.chip .conf {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  border-radius: 0 2px 2px 0;
+  background: #257de0;
+}
+.gen-out {
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+/* softmax bars */
+.softmax {
+  margin-top: 8px;
+}
+.sm-row {
+  display: grid;
+  grid-template-columns: 64px 1fr 44px;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  font-size: 12px;
+}
+.sm-label {
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sm-track {
+  height: 14px;
+}
+.sm-bar {
+  display: block;
+  height: 14px;
+  min-width: 2px;
+  border-radius: 0 4px 4px 0;
+  background: #b9c3d3;
+}
+.sm-row.picked .sm-bar {
+  background: #257de0;
+}
+.sm-row.picked .sm-label {
+  font-weight: 700;
+}
+.sm-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+/* training */
+.train-actions {
+  display: flex;
+  gap: 6px;
+  margin: 12px 0 10px;
+}
+.train-actions .btn {
+  flex: 1;
+}
+.run-status {
+  margin-bottom: 10px;
+  font-size: 12.5px;
+}
+.run-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: baseline;
+  margin-bottom: 5px;
+}
+.run-status .bar {
+  height: 6px;
+  border-radius: 3px;
+  background: #e2e8f0;
+  overflow: hidden;
+  margin-bottom: 5px;
+}
+.run-status .bar span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--primary);
+  transition: width 0.3s;
+}
+.run-status.done .bar span {
+  background: var(--ok);
+}
+.run-status.failed .bar span {
+  background: var(--danger);
+}
+.sample pre {
+  margin: 4px 0 10px;
+  padding: 8px;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.prompt-text {
+  color: var(--muted);
+  text-decoration: underline dotted;
+}
+.weights-note {
+  margin-top: 6px;
+  font-size: 12.5px;
+}
+
+/* loss chart */
+.loss-chart {
+  position: relative;
+  margin: 6px 0 10px;
+}
+.loss-chart figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 10px;
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+.chart-title {
+  font-weight: 600;
+}
+.legend {
+  display: flex;
+  gap: 10px;
+  color: var(--muted);
+}
+.legend b {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.key {
+  display: inline-block;
+  width: 12px;
+  height: 2px;
+  vertical-align: middle;
+  border-radius: 1px;
+}
+.key.k1 {
+  background: #257de0;
+}
+.key.k2 {
+  background: #f47230;
+}
+.loss-chart svg {
+  display: block;
+  overflow: visible;
+  touch-action: none;
+}
+.loss-chart .grid {
+  stroke: #eef1f5;
+  stroke-width: 1;
+}
+.loss-chart .axis {
+  fill: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.loss-chart .series {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.loss-chart .series.s1 {
+  stroke: #257de0;
+}
+.loss-chart .series.s2 {
+  stroke: #f47230;
+}
+.loss-chart .dot {
+  stroke: #fff;
+  stroke-width: 2;
+}
+.loss-chart .dot.s1 {
+  fill: #257de0;
+}
+.loss-chart .dot.s2 {
+  fill: #f47230;
+}
+.loss-chart .crosshair {
+  stroke: #94a3b8;
+  stroke-width: 1;
+}
+.chart-tip {
+  position: absolute;
+  top: 26px;
+  width: 170px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.1);
+  font-size: 11.5px;
+  pointer-events: none;
+}
+.chart-tip b {
+  font-variant-numeric: tabular-nums;
+}
+.chart-note {
+  margin: 4px 0 0;
+}
+
+/* inspector summary card and status bar */
+.stack-summary {
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.stack-summary h3 {
+  margin: 0 0 4px;
+}
+.stack-summary p {
+  margin: 0 0 8px;
+}
+.stack-links {
+  display: grid;
+  gap: 4px;
+}
+.stack-links button {
+  min-width: 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.stack-links button:hover {
+  border-color: var(--primary);
+}
+.stack-links b {
+  flex-shrink: 0;
+}
+.stack-links span {
+  min-width: 0;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status-run {
+  padding: 1px 10px;
+  border: 1px solid var(--primary);
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.dataset-text {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.react-flow__handle.hidden-handle {
+  opacity: 0;
+  pointer-events: none;
+}
+.field input[type="range"] {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  accent-color: var(--primary);
+}

@@ -24,7 +24,12 @@ function LayerNodeView({ data, selected }: NodeProps<LayerNodeType>) {
 
   return (
     <div className={classes} style={{ "--c": color } as CSSProperties}>
-      {!isInput && <Handle type="target" position={Position.Top} />}
+      {isInput ? (
+        // Only the tokenizer's dashed edge arrives here; nothing can be connected into an Input.
+        <Handle type="target" position={Position.Top} isConnectable={false} className="hidden-handle" />
+      ) : (
+        <Handle type="target" position={Position.Top} />
+      )}
       <div className="layer-head">
         <span className="layer-op">{node.op}</span>
         {info && info.params > 0 && (

@@ -4,9 +4,12 @@ same app. Serve both with ``nndesigner serve`` (localhost only)."""
 from __future__ import annotations
 
 import functools
+import inspect
 import os
 import time
 from typing import Any, Literal
+
+import anyio
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -14,6 +17,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from . import service, summary
 from .graph import Graph
 from .hub import import_from_hub
+from .lab import get_lab
 from .ops import format_number, human_count
 from .store import Workspace
 from .templates import build_template
@@ -32,11 +36,27 @@ Imported large models can be shrunk with resize_model before test_forward.
 Graphs save themselves in the workspace after every change. To keep a design
 next to code, save_graph writes its file to an absolute path; open_graph reads
 one back. Deleted graphs go to the workspace's trash and can be reopened.
+
+Language models (token input [B, T] -> logits [B, T, vocab]) run end to end:
+set_tokenizer chooses how text becomes tokens, train teaches the model on a
+dataset (built-in: addition, reverse, sort, sentences; or add_dataset), and
+generate samples text while showing the softmax probabilities of each token.
+Templates build attention from basic layers (q/k/v projections, SplitHeads,
+RoPE, MatMul scores, CausalMask, Softmax, MergeHeads) so every step is visible.
 """
 
 
 def _tool_errors(fn):
     """Show our own error messages to the agent (the SDK hides unexpected ones)."""
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def run_async(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except ValueError as e:
+                raise ToolError(str(e)) from e
+        return run_async
+
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         try:
@@ -263,8 +283,153 @@ def create_server(ws: Workspace) -> MCPServer:
         code, path = service.export_code(ws, ws.get(graph), save)
         return f"saved to {path}\n\n{code}" if path else code
 
+    _add_lab_tools(ws, tool)
     _forbid_unknown_arguments(mcp)
     return mcp
+
+
+def _pct(p: float) -> str:
+    return f"{p * 100:.0f}%" if p >= 0.01 else f"{p * 100:.1f}%"
+
+
+def _run_text(r: dict) -> str:
+    lines = [f"{r['status']}: {r['doc']} on {r['dataset']}, step {r['step']}/{r['steps']}"
+             + (f", loss {r['loss']:.3f}" if r.get("loss") is not None else "")
+             + (f", validation loss {r['val_loss']:.3f}" if r.get("val_loss") is not None else "")]
+    if r.get("tokens_per_sec"):
+        lines.append(f"{r['tokens_per_sec']:,} tokens/s on {r['device']}, {r['elapsed']}s elapsed, "
+                     f"{human_count(r['params'])} parameters, tokenizer {r['tokenizer']}")
+    if r.get("message"):
+        lines.append(r["message"])
+    if r.get("error"):
+        lines.append(f"error: {r['error']}")
+    if r.get("sample"):
+        s = r["sample"]
+        lines.append(f"sample at step {s['step']}: {s['prompt']!r} -> {s['text']!r}")
+    return "\n".join(lines)
+
+
+def _add_lab_tools(ws: Workspace, tool) -> None:
+    """Tokenizer, datasets, training and generation: the stack around the graph."""
+    lab = get_lab(ws)
+
+    @tool
+    async def set_tokenizer(kind: Literal["byte", "char", "bpe", "huggingface"], dataset: str | None = None,
+                            vocab_size: int | None = None, repo: str | None = None, fit_model: bool = False,
+                            graph: str | None = None) -> str:
+        """Choose how text becomes token ids for a language-model graph.
+        byte: each UTF-8 byte is a token (256). char: each character of the
+        training text. bpe: byte-pair encoding, vocab_size tokens learned from
+        text. huggingface: a Hub model's own tokenizer (repo; defaults to the
+        imported model's). char and bpe learn from `dataset` now, or from the
+        training text when training starts. fit_model=true resizes a template
+        model's vocab_size to the tokenizer's size."""
+        tok = await anyio.to_thread.run_sync(lambda: lab.set_tokenizer(
+            graph, kind, vocab_size=vocab_size, dataset=dataset, repo=repo, fit_model=fit_model, author="agent"))
+        doc = ws.get(graph)
+        if tok is None:
+            return f"{doc.id}: {kind} tokenizer set; it learns its vocabulary from the dataset when training starts"
+        sample = lab.datasets.info(dataset)["preview"][:60] if dataset else "Hello world"
+        try:
+            view = lab.tokenize(doc.id, sample)
+            shown = " ".join(f"{t['text']!r}" for t in view["tokens"][:24])
+            return f"{doc.id}: tokenizer {tok.describe()} (model vocab {view['model_vocab']})\n{sample!r} -> {shown}"
+        except ValueError as e:
+            return f"{doc.id}: tokenizer {tok.describe()} ({e})"
+
+    @tool
+    def tokenize(text: str, graph: str | None = None) -> str:
+        """Show how the graph's tokenizer splits text: each token's text and id."""
+        r = lab.tokenize(graph, text)
+        shown = " ".join(f"{t['text']!r}:{t['id']}" for t in r["tokens"][:200])
+        more = f" ... (+{r['count'] - 200})" if r["count"] > 200 else ""
+        return f"{r['chars']} characters -> {r['count']} tokens ({r['tokenizer']})\n{shown}{more}"
+
+    @tool
+    def list_datasets() -> str:
+        """Datasets you can train on: built-in generated ones and any you added."""
+        rows = [f"{d['name']}{' (built-in)' if d['builtin'] else ''}: {d['chars']:,} characters, "
+                f"{d['distinct_chars']} distinct. {d['description']} Try the prompt {d['prompt']!r}."
+                for d in lab.datasets.list()]
+        return "\n".join(rows)
+
+    @tool
+    def add_dataset(name: str, text: str | None = None, path: str | None = None) -> str:
+        """Add training text under a name: pass the text itself, or an absolute
+        path to a UTF-8 text file. It is kept in the workspace's data folder."""
+        if (text is None) == (path is None):
+            raise ToolError("give either text or path")
+        if path is not None:
+            from pathlib import Path
+            p = Path(_absolute(path))
+            if not p.is_file():
+                raise ToolError(f"no file at {p}")
+            text = p.read_text(encoding="utf-8", errors="replace")
+        name = lab.datasets.add(name, text)
+        d = lab.datasets.info(name)
+        return f"added dataset {name}: {d['chars']:,} characters, {d['distinct_chars']} distinct"
+
+    @tool
+    async def train(action: Literal["start", "status", "stop"] = "start", dataset: str | None = None,
+                    steps: int | None = None, batch_size: int | None = None, block_size: int | None = None,
+                    lr: float | None = None, weight_decay: float | None = None, warmup: int | None = None,
+                    grad_clip: float | None = None, eval_every: int | None = None,
+                    device: Literal["auto", "cpu", "cuda", "mps"] | None = None, seed: int | None = None,
+                    fresh: bool = False, wait_seconds: int = 0, graph: str | None = None) -> str:
+        """Train a language-model graph on a dataset: next-token prediction,
+        cross-entropy loss, AdamW with warmup and cosine decay. It runs in the
+        background and continues from the graph's saved weights (fresh=true
+        starts over from random weights). Settings left out keep their last
+        values. action='status' reports progress and a text sample; 'stop'
+        stops early and saves. wait_seconds (up to 600) waits for the run to
+        end before answering."""
+        if action == "start":
+            settings = {k: v for k, v in dict(dataset=dataset, steps=steps, batch_size=batch_size,
+                                              block_size=block_size, lr=lr, weight_decay=weight_decay,
+                                              warmup=warmup, grad_clip=grad_clip, eval_every=eval_every,
+                                              device=device, seed=seed).items() if v is not None}
+            run = await anyio.to_thread.run_sync(lambda: lab.start(graph, settings, fresh, author="agent"))
+        elif action == "stop":
+            run = lab.stop()
+            if run is None:
+                return "no training run yet"
+        else:
+            run = lab.run
+            if run is None:
+                return "no training run yet: use train(action='start', dataset=...)"
+        deadline = time.monotonic() + max(0, min(wait_seconds, 600))
+        while run.active and time.monotonic() < deadline:
+            await anyio.sleep(0.5)
+        text = _run_text(run.summary(history=False))
+        if action == "start" and run.active and not wait_seconds:
+            text += "\nrunning in the background: check with train(action='status')"
+        return text
+
+    @tool
+    async def generate(prompt: str = "", max_new_tokens: int = 100, temperature: float = 0.8,
+                       top_k: int | None = None, top_p: float | None = None, seed: int | None = None,
+                       graph: str | None = None) -> str:
+        """Generate text with a language-model graph: tokenize the prompt, run
+        the model, softmax the last position's logits, sample a token, append,
+        repeat. temperature 0 always picks the likeliest token; top_k / top_p
+        restrict sampling to the likeliest tokens. Reports each new token with
+        the probability it had and its strongest alternatives."""
+        r = await anyio.to_thread.run_sync(lambda: lab.generate(
+            graph, prompt, max_new_tokens, temperature, top_k, top_p, seed))
+        w = r["weights"]
+        state = (f"trained {w['steps']:,} steps on {w['dataset']}, validation loss {w['val_loss']}" if w
+                 else "UNTRAINED: random weights, so the text is noise; train it first")
+        lines = [f"{state}; tokenizer {r['tokenizer']}"]
+        if r["note"]:
+            lines.append(r["note"])
+        lines.append(f"{prompt!r} -> {r['text']!r}")
+        lines.append("each new token, its probability, and the alternatives (softmax):")
+        for i, t in enumerate(r["tokens"][:12], 1):
+            alts = ", ".join(f"{a['text']!r} {_pct(a['prob'])}" for a in t["top"] if a["id"] != t["id"])[:120]
+            lines.append(f"  {i}. {t['text']!r} {_pct(t['prob'])} (also {alts})")
+        if len(r["tokens"]) > 12:
+            lines.append(f"  ... {len(r['tokens']) - 12} more")
+        return "\n".join(lines)
 
 
 def _forbid_unknown_arguments(mcp: MCPServer) -> None:

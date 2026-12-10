@@ -1,0 +1,224 @@
+"""The language-model stack: explicit attention, tokenizers, datasets,
+training, weights and generation, through Python, MCP and the canvas API."""
+import asyncio
+
+import pytest
+import torch
+from starlette.testclient import TestClient
+
+from nndesigner import service
+from nndesigner.codegen import generate_code
+from nndesigner.compile import GraphModule
+from nndesigner.datasets import DatasetError, Datasets
+from nndesigner.lab import LabError, get_lab, lm_info
+from nndesigner.mcp_server import create_server
+from nndesigner.ops import ShapeError, TensorSpec, get_op, validate_params
+from nndesigner.shapes import infer
+from nndesigner.store import Workspace
+from nndesigner.templates import build_template
+from nndesigner.tokenizer import BPETokenizer, ByteTokenizer, CharTokenizer, TokenizerError, from_config
+from nndesigner.web import add_web_routes
+
+TINY = {"d_model": 32, "n_layers": 1, "n_heads": 2, "n_kv_heads": 1, "d_ff": 64, "context": 32}
+QUICK = {"dataset": "addition", "steps": 60, "batch_size": 16, "block_size": 16, "eval_every": 20,
+         "warmup": 5, "lr": 3e-3, "device": "cpu"}
+
+
+def tiny_llama(ws, name="adder"):
+    ws.add_document(name, build_template("llama", TINY))
+    return name
+
+
+def finish(lab, timeout=120):
+    run = lab.run
+    run.thread.join(timeout)
+    assert not run.thread.is_alive(), "training did not finish in time"
+    assert run.status == "done", run.error
+    return run
+
+
+@pytest.mark.parametrize("template,options", [
+    ("llama", {}), ("llama", {"n_kv_heads": 4}), ("gpt", {}), ("gpt", {"bias": False}),
+])
+def test_explicit_attention_computes_what_the_fused_layer_does(template, options):
+    explicit = build_template(template, {**options, "attention": "explicit"})
+    fused = build_template(template, {**options, "attention": "fused"})
+    a, b = GraphModule(explicit).eval(), GraphModule(fused).eval()
+    assert infer(explicit).total_params == infer(fused).total_params
+    assert a.state_dict().keys() == b.state_dict().keys()  # so trained weights move between the two
+    b.load_state_dict(a.state_dict())
+    ids = torch.randint(0, 65, (2, 12))
+    with torch.no_grad():
+        assert torch.allclose(a(ids), b(ids), atol=1e-4)
+    attention = explicit.blocks["Attention"]
+    assert {"SplitHeads", "MatMul", "CausalMask", "Softmax", "MergeHeads"} <= {n.op for n in attention.nodes.values()}
+    exec(compile(generate_code(explicit), "<export>", "exec"), {})  # the exported code runs
+
+
+def test_attention_layers_explain_shape_mistakes():
+    def run(op, params, *shapes):
+        spec = get_op(op)
+        return spec.infer(validate_params(spec, params), [TensorSpec(s) for s in shapes])
+
+    assert run("MatMul", {"transpose_b": True, "scale": True}, ("B", 4, "T", 16), ("B", 4, "T", 16)).out.shape == \
+        ("B", 4, "T", "T")
+    with pytest.raises(ShapeError, match="transposed"):
+        run("MatMul", {"transpose_b": True}, ("B", 4, "T", 16), ("B", 4, "T", 8))
+    with pytest.raises(ShapeError, match="split evenly"):
+        run("SplitHeads", {"n_heads": 3}, ("B", "T", 32))
+    assert run("RepeatKV", {"repeats": 2}, ("B", 2, "T", 16)).out.shape == ("B", 4, "T", 16)
+    with pytest.raises(ShapeError):
+        run("CausalMask", {}, ("T",))
+
+
+def test_tokenizers_round_trip_and_save_what_they_learned():
+    text = "the cat sat on the mat. the cat ate. héllo ✓\n" * 40
+    for tok in (ByteTokenizer(), CharTokenizer.fit(text), BPETokenizer.train(text, 300)):
+        assert tok.decode(tok.encode(text)) == text
+        again = from_config(tok.to_dict())
+        assert again.encode(text) == tok.encode(text) and again.vocab_size == tok.vocab_size
+    bpe = BPETokenizer.train(text, 300)
+    assert len(bpe.encode(text)) < len(text.encode()) / 2  # merges make tokens of whole words
+    with pytest.raises(TokenizerError, match="'z'"):
+        CharTokenizer.fit("abc").encode("abz")
+    with pytest.raises(TokenizerError):
+        from_config({"kind": "bpe", "merges": [[1, 2], [999, 3]]})  # refers to a token that doesn't exist yet
+
+
+def test_datasets_are_generated_or_added_and_kept_in_the_workspace(tmp_path):
+    ds = Datasets(tmp_path)
+    assert {"addition", "reverse", "sort", "sentences"} <= set(ds.names())
+    assert ds.text("addition") == Datasets(None).text("addition")  # generated the same way every time
+    assert ds.add("notes", "hello world\n" * 10) == "notes"
+    assert (tmp_path / "data" / "notes.txt").is_file() and "notes" in Datasets(tmp_path).names()
+    for bad in ("addition", "../x", "Has Caps"):
+        with pytest.raises(DatasetError):
+            ds.add(bad, "text")
+    with pytest.raises(DatasetError):
+        ds.text("missing")
+
+
+def test_train_save_weights_and_generate(tmp_path):
+    ws = Workspace(tmp_path)
+    lab = get_lab(ws)
+    doc = tiny_llama(ws)
+    events = []
+    ws.subscribe(events.append)
+
+    lab.set_tokenizer(doc, "char", dataset="addition", fit_model=True)
+    assert lm_info(ws.get(doc).graph, ws.get(doc).inference).vocab == 13  # resized to the 13 characters
+
+    lab.start(doc, QUICK)
+    with pytest.raises(LabError, match="in progress"):
+        lab.start(doc, QUICK)
+    run = finish(lab)
+    first, last = run.history[0], run.history[-1]
+    assert last["loss"] < first["loss"] - 0.2 and run.samples  # below a uniform guess over 13 tokens
+    meta = lab.weights_meta(doc)
+    assert meta["steps"] == 60 and meta["dataset"] == "addition"
+    assert (tmp_path / "weights" / f"{doc}.pt").is_file()
+    assert {"training", "weights"} <= {e["type"] for e in events}
+
+    out = lab.generate(doc, "37+45=", max_new_tokens=4, temperature=0, seed=1)
+    assert out["trained"] and len(out["tokens"]) == 4
+    for t in out["tokens"]:
+        probs = [x["prob"] for x in t["top"]]
+        assert probs == sorted(probs, reverse=True) and 0 < sum(probs) <= 1.0001
+        assert t["id"] == t["top"][0]["id"]  # temperature 0 takes the likeliest token
+
+    # Continuing adds to the same weights; an edited graph keeps what still fits.
+    lab.start(doc, {**QUICK, "steps": 20})
+    finish(lab)
+    assert lab.weights_meta(doc)["steps"] == 80
+    assert lab.stack(doc)["weights"]["matches_graph"]
+    service.resize_document(ws, doc, {"d_ff": 96}, "user")  # the MLP weights no longer fit; the rest still do
+    stack = lab.stack(doc)
+    assert stack["weights"]["steps"] == 80 and not stack["weights"]["matches_graph"]
+    note = lab.generate(doc, "1+1=", max_new_tokens=2, seed=0)["note"]
+    assert "untrained" in note and "graph changed" in note
+
+
+def test_weights_follow_their_graph(tmp_path):
+    ws = Workspace(tmp_path)
+    lab = get_lab(ws)
+    doc = tiny_llama(ws)
+    lab.start(doc, {**QUICK, "steps": 5})
+    finish(lab)
+    weights = tmp_path / "weights"
+
+    ws.rename_document(doc, "Adder Two")
+    assert (weights / "adder-two.pt").is_file() and not (weights / "adder.pt").exists()
+    copy = ws.duplicate_document("adder-two")
+    assert (weights / f"{copy.id}.pt").is_file() and (weights / "adder-two.pt").is_file()
+    trash = ws.delete_document("adder-two")
+    assert not (weights / "adder-two.pt").exists()
+    ws.restore_from_trash(trash.name)
+    assert lab.weights_meta("adder-two")["steps"] == 5
+
+    assert lab.forget_weights("adder-two").startswith("trash/")
+    assert lab.weights_meta("adder-two") is None
+    assert not lab.generate("adder-two", "1+1=", max_new_tokens=2, seed=0)["trained"]
+
+
+def test_training_refuses_graphs_that_are_not_language_models(tmp_path):
+    ws = Workspace(tmp_path)
+    ws.add_document("mlp", build_template("mlp"))
+    lab = get_lab(ws)
+    with pytest.raises(LabError, match="language model"):
+        lab.start("mlp", QUICK)
+    assert lab.stack("mlp")["lm"] is None and "language model" in lab.stack("mlp")["reason"]
+    doc = tiny_llama(ws)
+    for bad in ({"steps": 0}, {"lr": -1}, {"dataset": "nope"}, {"block_size": 40_000}, {"unknown": 1}):
+        with pytest.raises(LabError):
+            lab.start(doc, {**QUICK, **bad})
+    # RoPE has no position table, but a GPT's learned positions stop at its context
+    ws.add_document("gpt", build_template("gpt", {"d_model": 32, "n_layers": 1, "n_heads": 2, "context": 32}))
+    with pytest.raises(LabError, match="position table"):
+        lab.start("gpt", {**QUICK, "block_size": 64})
+
+
+def test_mcp_tools_for_the_stack(tmp_path):
+    ws = Workspace(tmp_path)
+    mcp = create_server(ws)
+    call = lambda name, args: str(asyncio.run(mcp.call_tool(name, args)))  # noqa: E731
+    ws.add_document("storyteller", build_template("gpt", {"d_model": 32, "n_layers": 1, "n_heads": 2, "context": 32}))
+    assert "bpe" in call("set_tokenizer", {"kind": "bpe", "dataset": "sentences", "vocab_size": 300,
+                                           "fit_model": True})
+    assert "tokens" in call("tokenize", {"text": "the dog is happy."})
+    assert "sentences" in call("list_datasets", {})
+    with pytest.raises(Exception, match="absolute"):
+        call("add_dataset", {"name": "mine", "path": "relative.txt"})
+    done = call("train", {"steps": 30, "batch_size": 8, "block_size": 16, "eval_every": 10, "device": "cpu",
+                          "wait_seconds": 120})
+    assert "done" in done.lower() and "loss" in done
+    out = call("generate", {"prompt": "the", "max_new_tokens": 5, "seed": 0})
+    assert "%" in out and "UNTRAINED" not in out
+
+
+def test_canvas_api_for_the_stack(tmp_path):
+    ws = Workspace(tmp_path)
+    mcp = create_server(ws)
+    add_web_routes(mcp, ws, "127.0.0.1", 8765)
+    c = TestClient(mcp.streamable_http_app(host="127.0.0.1"), base_url="http://127.0.0.1:8765")
+    doc = tiny_llama(ws)
+
+    stack = c.get(f"/api/graphs/{doc}/stack").json()
+    assert stack["lm"]["vocab"] == 256 and stack["tokenizer"]["kind"] == "byte" and stack["weights"] is None
+    r = c.post(f"/api/graphs/{doc}/tokenizer", json={"kind": "char", "dataset": "reverse", "fit_model": True})
+    assert r.status_code == 200, r.text
+    assert r.json()["doc"]["inference"]["outputs"] and r.json()["stack"]["lm"]["vocab"] == 28
+    tokens = c.post(f"/api/graphs/{doc}/tokenize", json={"text": "planet>"}).json()
+    assert tokens["count"] == 7 and tokens["tokens"][0]["text"] == "p"
+    assert c.post(f"/api/graphs/{doc}/tokenize", json={"text": "PLANET"}).status_code == 400  # not in its vocabulary
+
+    added = c.post("/api/datasets", json={"name": "words", "text": "planet>tenalp\n" * 200}).json()
+    assert "words" in [d["name"] for d in added["datasets"]]
+    r = c.post(f"/api/graphs/{doc}/train", json={"settings": {**QUICK, "dataset": "words", "steps": 10}})
+    assert r.status_code == 200, r.text
+    finish(get_lab(ws))
+    assert c.get("/api/training").json()["run"]["status"] == "done"
+    gen = c.post(f"/api/graphs/{doc}/generate", json={"prompt": "planet>", "max_new_tokens": 3, "seed": 0}).json()
+    assert gen["trained"] and len(gen["tokens"]) == 3 and gen["prompt"][0]["text"] == "p"
+    assert c.post(f"/api/graphs/{doc}/generate", json={"temperature": 9}).status_code == 400
+    assert c.post(f"/api/graphs/{doc}/weights/forget", json={}).status_code == 200
+    assert c.get(f"/api/graphs/{doc}/stack").json()["weights"] is None

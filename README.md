@@ -4,6 +4,10 @@ Design small neural networks visually, with a local MCP server so coding
 agents (Claude Code and others) can build, inspect, import and export models
 on the same workspace you are looking at.
 
+Language models get their whole stack, not just the layers: text goes through
+a tokenizer into the graph, its logits go through softmax and sampling back to
+text, and the same graph trains on your CPU or GPU with its loss drawn live.
+
 One local process serves both: the canvas at `http://127.0.0.1:8765/` and the
 MCP endpoint at `http://127.0.0.1:8765/mcp`. Edits from either side show up in
 the other immediately.
@@ -55,9 +59,15 @@ still there.
 NNDesigner/
   graphs/<id>.json    the design files (one per graph)
   history/<id>.json   undo/redo and change log, kept apart from the design
-  trash/              deleted graphs, restorable
+  trash/              deleted graphs (and their weights), restorable
   exports/            PyTorch files written by export_code
+  weights/<id>.pt     trained weights (a PyTorch state_dict) + <id>.json: steps, dataset, loss
+  data/<name>.txt     training text you added
 ```
+
+Weights follow their graph when it is renamed, duplicated, deleted or
+restored. They are loaded with `torch.load(weights_only=True)`, so a weights
+file cannot run code.
 
 A design file is plain JSON (`"format": "nndesigner", "version": 1`) that you
 can commit next to your code or send to someone. Use the **⋯** menu next to the
@@ -101,6 +111,44 @@ npm run dev     # hot reload on :5173, API proxied to a running `nndesigner serv
 The canvas API accepts requests only from the server's own origin, so other
 sites open in your browser cannot drive it.
 
+## Language models: tokenizer to softmax, and training
+
+A graph is a language model when it takes token ids `[B, T]` and returns
+logits `[B, T, vocab]`, like the `gpt` and `llama` templates and imported
+Llama, Qwen2 and GPT-2 models. The canvas then draws the stack around it: a
+**Tokenizer** card above the input, and **Softmax · sampling** and
+**Cross-entropy · AdamW** cards below the logits. Click one to open it.
+
+- **Tokenizer.** `byte` (256 tokens, nothing to learn), `char` (every
+  character of the training text), `bpe` (byte-pair encoding, learned from a
+  dataset as GPT and Llama do) or `huggingface` (a Hub model's own
+  `tokenizer.json`). It can resize a template's vocabulary to match. Type in
+  *Try it* to see the text split into tokens and their ids.
+- **Train.** Next-token prediction on a dataset with AdamW, warmup then a
+  cosine schedule, and gradient clipping. You can stop it and continue later.
+  Training and validation loss are drawn as it runs, with a sample of
+  generated text at every evaluation. One run at a time, in a background
+  thread, on `auto` / `cpu` / `cuda` / `mps`. Built-in datasets are generated
+  locally, nothing is downloaded: `addition` (`37+45=82`), `reverse`, `sort`
+  and `sentences` (a small English grammar). **Add your own text** to train on
+  anything else. If you edit the graph after training, the layers that still
+  fit keep their weights and the changed ones start fresh.
+- **Generate.** The prompt is tokenized and the model runs on it. Softmax turns
+  the last position's logits into probabilities and one token is sampled
+  (temperature, top-k), then this repeats. Each output token shows how likely
+  it was. Click one to see the probabilities of the tokens it was chosen from.
+
+A tiny Llama (850K parameters) trains at about 17K tokens/s on a laptop CPU.
+In 300 steps (40 s) it learns to write grammatical sentences.
+
+Attention is built from basic layers by default (`attention: "explicit"`):
+q/k/v projections, `SplitHeads`, `RoPE`, `RepeatKV` (grouped-query
+attention), `MatMul` (scores = q·kᵀ/√d), `CausalMask`, `Softmax`, `MatMul`
+with v, `MergeHeads` and the output projection. Double-click into the decoder
+layer, then into its attention block, to see or change any step. The weights
+have the same names as the single `SelfAttention` layer (`attention: "fused"`),
+so a model trained one way loads the other way.
+
 ## MCP tools
 
 | Tool | What it does |
@@ -115,6 +163,10 @@ sites open in your browser cannot drive it.
 | `history` | Change log (who changed what), undo, redo |
 | `test_forward` | Build the real PyTorch model and run random inputs through it |
 | `export_code` | Standalone, readable PyTorch file |
+| `set_tokenizer`, `tokenize` | Choose the tokenizer (byte, char, bpe, huggingface) and see how it splits text |
+| `list_datasets`, `add_dataset` | Built-in datasets, or add text (inline or from an absolute path) |
+| `train` | Start, check or stop training; can wait for it and report loss, speed and a sample |
+| `generate` | Sample text, with each token's probability and the alternatives it beat |
 
 Edits are atomic (a failed edit changes nothing) and recorded with their
 author, so the canvas can show which changes the agent made. Unknown or
@@ -153,12 +205,15 @@ src/nndesigner/
   shapes.py     shape inference with plain-language errors
   compile.py    graph -> torch.nn.Module
   codegen.py    graph -> readable PyTorch file
-  helpers.py    SelfAttention, PositionalEmbedding (copied into exports)
+  helpers.py    SelfAttention, RoPE, MatMul, ... (copied into exports)
   templates.py  built-in architectures
   hub.py        Hugging Face import
   store.py      workspace, files, undo/redo, change log, events
   summary.py    text views for agents
   service.py    operations shared by the MCP tools and the canvas API
+  tokenizer.py  byte, char, BPE and Hugging Face tokenizers
+  datasets.py   built-in generated datasets and your own text
+  lab.py        training loop, weights, generation (softmax + sampling)
   mcp_server.py MCP tools
   web.py        canvas: JSON API, live event stream, static files
   web/          the built canvas (from frontend/)

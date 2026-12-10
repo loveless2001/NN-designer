@@ -454,8 +454,11 @@ class Workspace:
             graph = src.graph.copy() if src.graph is not None else None
             if graph is not None:
                 graph.name = name if new_name else self._free_id(name)
-            return self.add_document(name, graph, copy.deepcopy(src.structure), copy.deepcopy(src.info),
-                                     author, summary=f"duplicated from {src.id}")
+            doc = self.add_document(name, graph, copy.deepcopy(src.structure), copy.deepcopy(src.info),
+                                    author, summary=f"duplicated from {src.id}")
+            # Companion files (trained weights) are copied by whoever owns them.
+            self._emit({"type": "copied", "doc": doc.id, "source": src.id, "author": author})
+            return doc
 
     def delete_document(self, doc_id: str, author: str = "user") -> Path | None:
         """Move a graph to the workspace's trash folder (with its history);
@@ -492,6 +495,7 @@ class Workspace:
             doc = self.add_design(d, p.stem, author, from_trash)
             if from_trash:
                 p.unlink(missing_ok=True)
+                self._emit({"type": "restored", "doc": doc.id, "trash": p.name, "author": author})
             return doc
 
     def restore_from_trash(self, name: str, author: str = "user") -> Document:

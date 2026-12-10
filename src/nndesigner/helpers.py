@@ -65,4 +65,77 @@ class SelfAttention(nn.Module):
         return self.o_proj(out.transpose(1, 2).reshape(b, t, self.n_heads * self.head_dim))
 
 
-HELPER_CLASSES = {"PositionalEmbedding": PositionalEmbedding, "SelfAttention": SelfAttention}
+class SplitHeads(nn.Module):
+    """[batch, seq, heads * head_dim] -> [batch, heads, seq, head_dim]."""
+
+    def __init__(self, n_heads):
+        super().__init__()
+        self.n_heads = n_heads
+
+    def forward(self, x):
+        b, t, _ = x.shape
+        return x.view(b, t, self.n_heads, -1).transpose(1, 2)
+
+
+class MergeHeads(nn.Module):
+    """[batch, heads, seq, head_dim] -> [batch, seq, heads * head_dim]."""
+
+    def forward(self, x):
+        b, h, t, d = x.shape
+        return x.transpose(1, 2).reshape(b, t, h * d)
+
+
+class RoPE(nn.Module):
+    """Rotary position embedding on [batch, heads, seq, head_dim]: each pair of
+    features is rotated by an angle proportional to the token's position."""
+
+    def __init__(self, theta=10000.0):
+        super().__init__()
+        self.theta = theta
+
+    def forward(self, x):
+        seq, half = x.shape[2], x.shape[3] // 2
+        freqs = 1.0 / (self.theta ** (torch.arange(0, half, device=x.device, dtype=torch.float32) / half))
+        angles = torch.outer(torch.arange(seq, device=x.device, dtype=torch.float32), freqs)
+        cos = torch.cat([angles.cos(), angles.cos()], dim=-1).to(x.dtype)
+        sin = torch.cat([angles.sin(), angles.sin()], dim=-1).to(x.dtype)
+        x1, x2 = x[..., :half], x[..., half:]
+        return x * cos + torch.cat([-x2, x1], dim=-1) * sin
+
+
+class RepeatKV(nn.Module):
+    """Repeat each key/value head so several query heads share it (grouped-query attention)."""
+
+    def __init__(self, repeats):
+        super().__init__()
+        self.repeats = repeats
+
+    def forward(self, x):
+        return x.repeat_interleave(self.repeats, dim=1)
+
+
+class MatMul(nn.Module):
+    """a @ b over the last two dimensions; with transpose_b, a @ b^T. With
+    scale, divides by sqrt(d), d being the size summed over (attention scores)."""
+
+    def __init__(self, transpose_b=False, scale=False):
+        super().__init__()
+        self.transpose_b = transpose_b
+        self.scale = scale
+
+    def forward(self, a, b):
+        out = a @ (b.transpose(-2, -1) if self.transpose_b else b)
+        return out / a.shape[-1] ** 0.5 if self.scale else out
+
+
+class CausalMask(nn.Module):
+    """Scores [..., query, key]: keys after the query's position become -inf."""
+
+    def forward(self, scores):
+        t, s = scores.shape[-2], scores.shape[-1]
+        future = torch.ones(t, s, dtype=torch.bool, device=scores.device).triu(s - t + 1)
+        return scores.masked_fill(future, float("-inf"))
+
+
+HELPER_CLASSES = {c.__name__: c for c in (PositionalEmbedding, SelfAttention, SplitHeads, MergeHeads, RoPE,
+                                          RepeatKV, MatMul, CausalMask)}

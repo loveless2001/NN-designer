@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
 import { api, subscribe } from "./api";
-import { Canvas } from "./components/Canvas";
+import { Canvas, type StageSpec } from "./components/Canvas";
 import { GraphInspector, NodeInspector } from "./components/Inspector";
 import { Palette } from "./components/Palette";
+import { runActive, StackPanel, StackSummary } from "./components/Stack";
+import type { Stage } from "./components/StageNode";
 import {
   Activity,
   ExportModal,
@@ -16,7 +18,7 @@ import {
 } from "./components/Panels";
 import { fullCount, humanCount, QUICK_PARAMS, shapeText } from "./format";
 import { layoutPositions } from "./layout";
-import type { Catalog, Doc, ForwardResult, Graph, Inference, State } from "./types";
+import type { Catalog, Doc, ForwardResult, Graph, Inference, RunInfo, StackInfo, State } from "./types";
 
 type ToastAction = { label: string; run: () => void };
 type Toast = { id: number; kind: "info" | "error" | "agent" | "ok"; text: string; action?: ToastAction };
@@ -56,6 +58,10 @@ export default function App() {
   const [live, setLive] = useState(false);
   const [loading, setLoading] = useState(true);
   const [tidyCount, setTidyCount] = useState(0);
+  const [stack, setStack] = useState<StackInfo | null>(null);
+  const [run, setRun] = useState<RunInfo | null>(null);
+  const runRef = useRef(run);
+  runRef.current = run;
 
   const block = path.length ? path[path.length - 1] : null;
   const docRef = useRef(doc);
@@ -108,11 +114,45 @@ export default function App() {
     })();
   }, [refreshState, openDoc, toast]);
 
+  // The language-model stack around the open graph: tokenizer, training, weights.
+  const refreshStack = useCallback(async (id: string) => {
+    try {
+      const s = await api<StackInfo>(`/api/graphs/${id}/stack`);
+      setStack((cur) => (docRef.current?.id === id ? s : cur));
+    } catch {
+      /* not fatal: the stack panels just stay hidden */
+    }
+  }, []);
+  useEffect(() => {
+    if (doc?.editable) refreshStack(doc.id);
+    else setStack(null);
+  }, [doc, refreshStack]);
+  useEffect(() => {
+    api<{ run: RunInfo | null }>("/api/training")
+      .then((r) => setRun(r.run))
+      .catch(() => undefined);
+  }, []);
+
   // Live updates from the agent (and other tabs).
   useEffect(
     () =>
       subscribe(async (ev) => {
         try {
+          if (ev.type === "training" && ev.run) {
+            const r = ev.run;
+            const prev = runRef.current;
+            if (prev && prev.id === r.id) {
+              setRun({ ...r, history: [...(prev.history ?? []), ...(r.points ?? [])] });
+            } else {
+              setRun((await api<{ run: RunInfo | null }>("/api/training")).run);
+            }
+            if (r.status === "failed" && r.error) toast("error", `Training failed: ${r.error}`);
+            return;
+          }
+          if (ev.type === "weights") {
+            if (ev.doc === docRef.current?.id) refreshStack(ev.doc);
+            return;
+          }
           if (ev.type === "created" || ev.type === "activated") {
             await refreshState();
             if (ev.author === "agent" && followRef.current && ev.doc !== docRef.current?.id) {
@@ -159,7 +199,7 @@ export default function App() {
           /* the next event will resync */
         }
       }, setLive),
-    [refreshState, openDoc, toast],
+    [refreshState, openDoc, toast, refreshStack],
   );
 
   // Leave blocks that no longer exist, drop selections that no longer exist.
@@ -167,8 +207,10 @@ export default function App() {
     if (!doc?.graph) return;
     if (path.some((b) => !doc.graph!.blocks?.[b])) setPath([]);
     const g = viewGraph(doc, block);
-    if (selected && !g?.nodes.some((n) => n.id === selected)) setSelected(null);
-  }, [doc, path, block, selected]);
+    if (selected?.startsWith("@")) {
+      if (block || (stack && stack.doc === doc.id && !stack.lm)) setSelected(null);
+    } else if (selected && !g?.nodes.some((n) => n.id === selected)) setSelected(null);
+  }, [doc, path, block, selected, stack]);
 
   const edit = useCallback(
     async (action: Record<string, unknown>): Promise<unknown> => {
@@ -192,6 +234,42 @@ export default function App() {
 
   const graph = viewGraph(doc, block);
   const inference = viewInference(doc, block);
+  const stages = useMemo<StageSpec | null>(() => {
+    if (block || !doc || !stack?.lm || stack.doc !== doc.id) return null;
+    const t = stack.tokenizer;
+    const mine = run && run.doc === doc.id ? run : null;
+    const w = stack.weights;
+    const training = runActive(mine);
+    return {
+      input: stack.lm.input,
+      output: stack.lm.output,
+      tokenizer: {
+        stage: "tokenizer",
+        kicker: "text → token ids",
+        title: "Tokenizer",
+        sub: t?.describe ?? `${t?.kind ?? "byte"} · learns from the training text`,
+        tone: t?.fits === false || t?.error ? "warn" : undefined,
+      },
+      generate: {
+        stage: "generate",
+        kicker: "logits → next token",
+        title: "Softmax · sampling",
+        sub: `probabilities over ${fullCount(stack.lm.vocab)} tokens`,
+      },
+      train: {
+        stage: "train",
+        kicker: "logits vs actual next token",
+        title: "Cross-entropy · AdamW",
+        sub: training
+          ? `step ${fullCount(mine!.step)} / ${fullCount(mine!.steps)}${mine!.loss != null ? ` · loss ${mine!.loss.toFixed(2)}` : ""}`
+          : w
+            ? `${fullCount(w.steps)} steps on ${w.dataset} · loss ${(w.val_loss ?? w.loss).toFixed(2)}`
+            : "untrained",
+        tone: training ? "busy" : w ? "ok" : undefined,
+      },
+    };
+  }, [block, doc, stack, run]);
+  const stageTab = selected?.startsWith("@") ? (selected.slice(1) as Stage) : null;
   const blockNames = Object.keys(doc?.graph?.blocks ?? {});
   const selectedNode = graph?.nodes.find((n) => n.id === selected);
   const specFor = useCallback((op: string) => catalog?.ops.find((o) => o.name === op), [catalog]);
@@ -222,7 +300,7 @@ export default function App() {
     return true;
   };
 
-  const run = async () => {
+  const runForward = async () => {
     if (!doc) return;
     try {
       const r = await api<ForwardResult>(`/api/graphs/${doc.id}/forward`, {});
@@ -439,7 +517,7 @@ export default function App() {
             <button className="btn" title="Lay the graph out automatically" onClick={tidy}>
               Tidy
             </button>
-            <button className="btn" title="Build the model in PyTorch and run random inputs through it" onClick={run}>
+            <button className="btn" title="Build the model in PyTorch and run random inputs through it" onClick={runForward}>
               ▶ Run
             </button>
             <button className="btn primary" onClick={() => setModal("export")}>
@@ -512,6 +590,7 @@ export default function App() {
                 selected={selected}
                 flash={flash}
                 viewKey={viewKey}
+                stages={stages}
                 onSelect={setSelected}
                 onConnect={(src, dst, replace) => edit({ action: "connect", src, dst, replace })}
                 onDelete={(targets) => edit({ action: "remove", targets })}
@@ -528,7 +607,21 @@ export default function App() {
           </section>
           <aside className="side">
             <div className="inspector">
-              {selectedNode ? (
+              {stageTab && stages && stack ? (
+                <StackPanel
+                  key={doc.id}
+                  doc={doc}
+                  stack={stack}
+                  run={run}
+                  tab={stageTab}
+                  onTab={(t) => setSelected(`@${t}`)}
+                  onStack={setStack}
+                  onDoc={(d) => (setDoc(d), refreshState().catch(() => undefined))}
+                  onRun={setRun}
+                  onError={(m) => toast("error", m)}
+                  onInfo={(m) => toast("ok", m)}
+                />
+              ) : selectedNode ? (
                 <NodeInspector
                   key={`${doc.id}/${block}/${selectedNode.id}`}
                   node={selectedNode}
@@ -551,6 +644,8 @@ export default function App() {
                   onError={(m) => toast("error", m)}
                 />
               ) : (
+                <>
+                {stages && stack && <StackSummary stack={stack} run={run} onOpen={(t) => setSelected(`@${t}`)} />}
                 <GraphInspector
                   doc={doc}
                   graph={graph}
@@ -560,6 +655,7 @@ export default function App() {
                   onResize={(options) => edit({ action: "resize", options, block: null })}
                   onSelect={setSelected}
                 />
+                </>
               )}
             </div>
             <Activity log={doc.log} />
@@ -578,7 +674,20 @@ export default function App() {
             {inference.errors.length ? `${inference.errors.length} problem(s)` : "shapes check out"}
           </span>
           <span className="spacer" />
-          <span className="muted">B = batch · T = sequence length · double-click a block to open it</span>
+          {run && runActive(run) ? (
+            <button
+              className="status-run"
+              onClick={async () => {
+                if (run.doc !== doc.id) await openDoc(run.doc);
+                setSelected("@train");
+              }}
+            >
+              Training {run.doc}: step {fullCount(run.step)}/{fullCount(run.steps)}
+              {run.loss != null && ` · loss ${run.loss.toFixed(3)}`}
+            </button>
+          ) : (
+            <span className="muted">B = batch · T = sequence length · double-click a block to open it</span>
+          )}
         </footer>
       )}
 

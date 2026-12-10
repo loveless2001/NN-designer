@@ -15,8 +15,20 @@ import { CATEGORY_COLORS, shapeText } from "../format";
 import { layoutPositions, NODE_W } from "../layout";
 import type { Catalog, Graph, Inference } from "../types";
 import { LayerNode, type LayerNodeType } from "./LayerNode";
+import { StageNode, type StageData, type StageNodeType } from "./StageNode";
 
-const nodeTypes = { layer: LayerNode };
+const nodeTypes = { layer: LayerNode, stage: StageNode };
+type AnyNode = LayerNodeType | StageNodeType;
+const isStage = (id: string) => id.startsWith("@");
+
+/** The stack around a language model: drawn above its input and below its logits. */
+export interface StageSpec {
+  input: string;
+  output: string;
+  tokenizer: StageData;
+  generate: StageData;
+  train: StageData;
+}
 
 export interface CanvasProps {
   graph: Graph;
@@ -25,6 +37,7 @@ export interface CanvasProps {
   selected: string | null;
   flash: Set<string>;
   viewKey: string;
+  stages?: StageSpec | null;
   onSelect: (id: string | null) => void;
   onConnect: (src: string, dst: string, replace: boolean) => void;
   onDelete: (targets: string[]) => void;
@@ -34,19 +47,64 @@ export interface CanvasProps {
 }
 
 export function Canvas(props: CanvasProps) {
-  const { graph, inference, catalog, selected, flash, viewKey } = props;
-  const rf = useReactFlow<LayerNodeType, Edge>();
-  const [nodes, setNodes, onNodesChange] = useNodesState<LayerNodeType>([]);
+  const { graph, inference, catalog, selected, flash, viewKey, stages } = props;
+  const rf = useReactFlow<AnyNode, Edge>();
+  const [nodes, setNodes, onNodesChange] = useNodesState<AnyNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const specs = useMemo(() => Object.fromEntries(catalog.ops.map((o) => [o.name, o])), [catalog]);
+  // Stage cards move with the input/output layers; their text updates on its own (training ticks often).
+  const stagesRef = useRef(stages);
+  stagesRef.current = stages;
+  const stageKey = stages ? `${stages.input}|${stages.output}` : "";
   const opOf = useCallback((id: string) => graph.nodes.find((n) => n.id === id)?.op ?? "", [graph]);
 
   // Rebuild the flow whenever the design changes.
   useEffect(() => {
     const pos = layoutPositions(graph);
     const outputs = new Set(inference?.outputs ?? []);
-    setNodes(
-      graph.nodes.map((n) => ({
+    const extra: StageNodeType[] = [];
+    const extraEdges: Edge[] = [];
+    const stages = stagesRef.current;
+    if (stages && pos[stages.input] && pos[stages.output]) {
+      const inp = pos[stages.input];
+      const out = pos[stages.output];
+      const stageNode = (id: string, data: StageData, x: number, y: number): StageNodeType => ({
+        id,
+        type: "stage",
+        position: { x, y },
+        data,
+        draggable: false,
+        deletable: false,
+        connectable: false,
+        selected: id === selected,
+      });
+      extra.push(
+        stageNode("@tokenizer", stages.tokenizer, inp.x, inp.y - 128),
+        stageNode("@generate", stages.generate, out.x - NODE_W / 2 - 16, out.y + 140),
+        stageNode("@train", stages.train, out.x + NODE_W / 2 + 16, out.y + 140),
+      );
+      const dashed = (id: string, source: string, target: string, label: string): Edge => ({
+        id,
+        source,
+        target,
+        label,
+        selectable: false,
+        deletable: false,
+        labelStyle: { fontSize: 10, fill: "#64748b" },
+        labelBgStyle: { fill: "#fff", fillOpacity: 0.92 },
+        labelBgPadding: [5, 2] as [number, number],
+        labelBgBorderRadius: 4,
+        style: { stroke: "#94a3b8", strokeWidth: 1.4, strokeDasharray: "5 4" },
+      });
+      extraEdges.push(
+        dashed("@e-tok", "@tokenizer", stages.input, "token ids"),
+        dashed("@e-gen", stages.output, "@generate", "logits"),
+        dashed("@e-train", stages.output, "@train", "logits vs next token"),
+      );
+    }
+    setNodes([
+      ...extra,
+      ...graph.nodes.map((n) => ({
         id: n.id,
         type: "layer" as const,
         position: pos[n.id],
@@ -59,9 +117,10 @@ export function Canvas(props: CanvasProps) {
           flash: flash.has(n.id),
         },
       })),
-    );
-    setEdges(
-      graph.edges.map((e) => {
+    ]);
+    setEdges([
+      ...extraEdges,
+      ...graph.edges.map((e) => {
         const info = inference?.nodes[e.src];
         const shape = info?.out ? shapeText(info.out, info.dtype) : undefined;
         const multi = (specs[opOf(e.dst)]?.inputs[1] ?? 1) !== 1;
@@ -80,8 +139,13 @@ export function Canvas(props: CanvasProps) {
                    strokeDasharray: info?.out ? undefined : "4 4" },
         };
       }),
-    );
-  }, [graph, inference, flash, specs, opOf, setNodes, setEdges]);
+    ]);
+  }, [graph, inference, flash, specs, opOf, setNodes, setEdges, stageKey]);
+
+  useEffect(() => {
+    if (!stages) return;
+    setNodes((ns) => ns.map((n) => (n.type === "stage" ? { ...n, data: stages[n.data.stage] } : n)));
+  }, [stages, setNodes]);
 
   // Keep the canvas selection in step with the app's.
   useEffect(() => {
@@ -92,6 +156,7 @@ export function Canvas(props: CanvasProps) {
   // from the top at a readable zoom rather than shrunk until nothing can be read.
   const wrap = useRef<HTMLDivElement>(null);
   const empty = graph.nodes.length === 0; // re-frame when the first layer arrives
+  const hasStages = stageKey !== ""; // ... and when the stack's cards appear around the graph
   useEffect(() => {
     const t = setTimeout(() => {
       const el = wrap.current;
@@ -112,10 +177,11 @@ export function Canvas(props: CanvasProps) {
       rf.setViewport({ x, y, zoom }, { duration: 250 });
     }, 80);
     return () => clearTimeout(t);
-  }, [viewKey, empty, rf]);
+  }, [viewKey, empty, hasStages, rf]);
 
   const isValidConnection = useCallback(
-    (c: Edge | Connection) => c.source !== c.target && opOf(c.target) !== "Input",
+    (c: Edge | Connection) =>
+      c.source !== c.target && !isStage(c.source) && !isStage(c.target) && opOf(c.target) !== "Input",
     [opOf],
   );
 
@@ -137,7 +203,7 @@ export function Canvas(props: CanvasProps) {
 
   return (
     <div className="flow" ref={wrap}>
-    <ReactFlow<LayerNodeType, Edge>
+    <ReactFlow<AnyNode, Edge>
       nodes={nodes}
       edges={edges}
       nodeTypes={nodeTypes}
@@ -151,18 +217,19 @@ export function Canvas(props: CanvasProps) {
       onNodeDragStart={(_, n) => props.onSelect(n.id)}
       onPaneClick={() => props.onSelect(null)}
       onNodeDoubleClick={(_, n) => {
-        if (n.data.node.op === "Block") props.onOpenBlock(String(n.data.node.params.block));
+        if (n.type === "layer" && n.data.node.op === "Block") props.onOpenBlock(String(n.data.node.params.block));
       }}
       onNodeDragStop={() => {
-        const all = rf.getNodes();
+        const all = rf.getNodes().filter((n) => !isStage(n.id));
         props.onLayout(Object.fromEntries(all.map((n) => [n.id, [Math.round(n.position.x), Math.round(n.position.y)]])));
       }}
       onDelete={({ nodes: ns, edges: es }) => {
-        const gone = new Set(ns.map((n) => n.id));
+        const layers = ns.filter((n) => !isStage(n.id));
+        const gone = new Set(layers.map((n) => n.id));
         const targets = [
-          ...ns.map((n) => n.id),
+          ...layers.map((n) => n.id),
           ...es
-            .filter((e) => !gone.has(e.source) && !gone.has(e.target))
+            .filter((e) => !isStage(e.id) && !gone.has(e.source) && !gone.has(e.target))
             .map((e) => `${e.source}->${e.target}`),
         ];
         if (targets.length) props.onDelete([...new Set(targets)]);
@@ -184,7 +251,9 @@ export function Canvas(props: CanvasProps) {
         pannable
         zoomable
         position="bottom-right"
-        nodeColor={(n) => CATEGORY_COLORS[(n as LayerNodeType).data.spec?.category ?? "shape"] ?? "#94a3b8"}
+        nodeColor={(n) =>
+          n.type === "stage" ? "#cbd5e1" : (CATEGORY_COLORS[(n as LayerNodeType).data.spec?.category ?? "shape"] ?? "#94a3b8")
+        }
         maskColor="rgba(241,245,249,0.7)"
       />
     </ReactFlow>

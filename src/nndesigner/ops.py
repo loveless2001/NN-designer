@@ -370,6 +370,62 @@ def _attention(p, xs):
     return Inferred(x, n, ModuleCall("SelfAttention", (d, h), kw))
 
 
+# Attention, one step at a time: these are what SelfAttention does inside.
+
+def _split_heads(p, xs):
+    x = _rank(_float(xs[0], "SplitHeads"), (3,), "SplitHeads", "[batch, seq, heads × head_dim]")
+    d = _concrete(x.shape[2], "SplitHeads features (last dimension)")
+    h = p["n_heads"]
+    if d % h:
+        raise ShapeError(f"{d} features do not split evenly into n_heads={h}")
+    return Inferred(TensorSpec((x.shape[0], h, x.shape[1], d // h)), 0, ModuleCall("SplitHeads", (h,)))
+
+
+def _merge_heads(p, xs):
+    x = _rank(_float(xs[0], "MergeHeads"), (4,), "MergeHeads", "[batch, heads, seq, head_dim]")
+    h = _concrete(x.shape[1], "MergeHeads heads (dimension 1)")
+    d = _concrete(x.shape[3], "MergeHeads head_dim (last dimension)")
+    return Inferred(TensorSpec((x.shape[0], x.shape[2], h * d)), 0, ModuleCall("MergeHeads"))
+
+
+def _rope(p, xs):
+    x = _rank(_float(xs[0], "RoPE"), (4,), "RoPE", "[batch, heads, seq, head_dim] (put SplitHeads first)")
+    d = _concrete(x.shape[3], "RoPE head_dim")
+    if d % 2:
+        raise ShapeError(f"RoPE rotates pairs of features, so head_dim must be even, got {d}")
+    return Inferred(x, 0, ModuleCall("RoPE", (), {} if p["theta"] == 10000.0 else {"theta": p["theta"]}))
+
+
+def _repeat_kv(p, xs):
+    x = _rank(_float(xs[0], "RepeatKV"), (4,), "RepeatKV", "[batch, kv_heads, seq, head_dim]")
+    h = _concrete(x.shape[1], "RepeatKV heads (dimension 1)")
+    r = p["repeats"]
+    return Inferred(TensorSpec((x.shape[0], h * r, x.shape[2], x.shape[3])), 0, ModuleCall("RepeatKV", (r,)))
+
+
+def _matmul(p, xs):
+    a, b = (_float(x, "MatMul") for x in xs)
+    if a.rank < 2 or a.rank != b.rank:
+        raise ShapeError(f"MatMul needs two inputs of the same rank (at least 2), got {a} and {b}")
+    if a.shape[:-2] != b.shape[:-2]:
+        raise ShapeError(f"MatMul inputs differ in their leading dimensions: {a} and {b}")
+    if p["transpose_b"]:
+        k_b, n, rule = b.shape[-1], b.shape[-2], "a's last dimension must equal b's last (b is transposed)"
+    else:
+        k_b, n, rule = b.shape[-2], b.shape[-1], "a's last dimension must equal b's second-to-last"
+    if a.shape[-1] != k_b:
+        raise ShapeError(f"cannot multiply {a} by {b}{'ᵀ' if p['transpose_b'] else ''}: {rule}")
+    kw = {k: True for k in ("transpose_b", "scale") if p[k]}
+    return Inferred(TensorSpec(a.shape[:-1] + (n,)), 0, ModuleCall("MatMul", (), kw))
+
+
+def _causal_mask(p, xs):
+    x = _float(xs[0], "CausalMask")
+    if x.rank < 2:
+        raise ShapeError(f"CausalMask expects scores [..., query, key], got {x}")
+    return Inferred(x, 0, ModuleCall("CausalMask"))
+
+
 def _concat(p, xs):
     for x in xs:
         _float(x, "Concat")
@@ -493,6 +549,35 @@ _op(OpSpec("SelfAttention", "attention",
             Param("dropout", "float", 0.0, "attention dropout during training")],
            (1, 1), "module", _attention,
            ("Attention Is All You Need (Vaswani et al., 2017)", "https://arxiv.org/abs/1706.03762")))
+_op(OpSpec("SplitHeads", "shape", "Split features into attention heads: [B, T, heads·d] -> [B, heads, T, d].",
+           [Param("n_heads", "int", REQUIRED, "number of heads", min=1)],
+           (1, 1), "module", _split_heads))
+_op(OpSpec("MergeHeads", "shape", "Join attention heads back together: [B, heads, T, d] -> [B, T, heads·d].",
+           [], (1, 1), "module", _merge_heads))
+_op(OpSpec("RoPE", "attention",
+           "Rotary positions: rotate each pair of query/key features by an angle that grows with the "
+           "token's position, so attention scores depend on relative distance.",
+           [Param("theta", "float", 10000.0, "base frequency; larger = slower rotation, longer context")],
+           (1, 1), "module", _rope,
+           ("RoFormer: Enhanced Transformer with Rotary Position Embedding (Su et al., 2021)",
+            "https://arxiv.org/abs/2104.09864")))
+_op(OpSpec("RepeatKV", "attention",
+           "Share each key/value head with several query heads (grouped-query attention).",
+           [Param("repeats", "int", REQUIRED, "query heads per key/value head", min=1)],
+           (1, 1), "module", _repeat_kv,
+           ("GQA: Training Generalized Multi-Query Transformer Models (Ainslie et al., 2023)",
+            "https://arxiv.org/abs/2305.13245")))
+_op(OpSpec("MatMul", "attention",
+           "Matrix product of input 0 and input 1 over the last two dimensions. Attention uses it twice: "
+           "scores = q·kᵀ/√d, then weights·v.",
+           [Param("transpose_b", "bool", False, "multiply by input 1 transposed (q·kᵀ)"),
+            Param("scale", "bool", False, "divide by √d, d = the size summed over (keeps softmax from saturating)")],
+           (2, 2), "module", _matmul,
+           ("Attention Is All You Need (Vaswani et al., 2017)", "https://arxiv.org/abs/1706.03762")))
+_op(OpSpec("CausalMask", "attention",
+           "Hide the future: scores for later tokens become -inf, so after softmax each token only "
+           "attends to itself and earlier tokens.",
+           [], (1, 1), "module", _causal_mask))
 _op(OpSpec("Add", "merge", "Element-wise sum, e.g. a residual connection.", [], (2, None), "add",
            lambda p, xs: Inferred(_same(xs, "Add"))))
 _op(OpSpec("Multiply", "merge", "Element-wise product, e.g. a gate.", [], (2, None), "mul",
