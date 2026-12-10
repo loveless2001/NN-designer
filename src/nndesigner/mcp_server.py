@@ -414,23 +414,12 @@ def _add_lab_tools(ws: Workspace, tool) -> None:
         first such Softmax (attn_weights in the Attention block of the templates).
         For every layer and head: its habit (e.g. 'mostly looks at the previous
         token') and the tokens the last token attends to most."""
-        from .lab import find_attention
-
         def run() -> str:
-            nonlocal node, block
-            if node is None:
-                doc = ws.get(graph)
-                if not doc.editable:
-                    raise ToolError(f"{doc.id!r} is a read-only structure view")
-                found = find_attention(doc.graph, doc.inference)
-                if not found:
-                    raise ToolError("no attention probabilities to show: this graph has no Softmax over "
-                                    "[batch, heads, query, key] (fused SelfAttention keeps them inside)")
-                block, node = found[0]
             r = lab.attention(graph, node, block, prompt)
+            node_, block_ = r["node"], r["block"]
             toks = [t["text"] for t in r["tokens"]]
             state = "trained" if r["trained"] else "UNTRAINED (random weights)"
-            lines = [f"attention at {block + '/' if block else ''}{node}, {state}, {len(toks)} tokens: "
+            lines = [f"attention at {block_ + '/' if block_ else ''}{node_}, {state}, {len(toks)} tokens: "
                      + " ".join(repr(t) for t in toks)]
             if r["note"]:
                 lines.append(r["note"])

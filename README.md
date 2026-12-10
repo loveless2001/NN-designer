@@ -197,6 +197,38 @@ Edits are atomic (a failed edit changes nothing) and recorded with their
 author, so the canvas can show which changes the agent made. Unknown or
 misspelled arguments are rejected rather than silently ignored.
 
+## Python
+
+Use a design in your own code, with no app running:
+
+```python
+import nndesigner as nd
+
+d = nd.template("llama", d_model=128, n_layers=4)   # or nd.load("adder.json")
+print(d)                     # every layer with its shape and parameter count
+model = d.module()           # a plain torch.nn.Module
+model(*d.example_inputs())   # random inputs of the right shapes
+d.save("my_llama.json")      # open it in the canvas later
+```
+
+Or drive the running app from a script or notebook. Edits, training and
+generation happen in the app and show live on the canvas, marked "Python"
+in the activity panel:
+
+```python
+app = nd.connect()                         # http://127.0.0.1:8765
+g = app.create("adder", "llama", d_model=64, n_layers=2)
+g.set_tokenizer("char", dataset="addition", fit_model=True)
+g.train(dataset="addition", steps=500)     # prints progress; Ctrl-C stops it
+print(g.generate("37+45=", 4, temperature=0))
+att = g.attention("37+45=")["weights"]     # tensor [layers, heads, query, key]
+model = g.module()                         # the trained model, to use in your own code
+g.show()                                   # switch the canvas to this graph
+```
+
+The client uses the canvas's own local API (`/api/...`), which may still
+change between versions.
+
 ## Templates
 
 `mlp`, `lenet5`, `cnn` (VGG-style), `resnet` (presets resnet18, resnet34,
@@ -240,6 +272,8 @@ src/nndesigner/
   datasets.py   built-in generated datasets and your own text
   lab.py        training loop, weights, generation (softmax + sampling)
   mcp_server.py MCP tools
+  api.py        Python API: load, template, Design (no app needed)
+  client.py     Python client for a running app (nndesigner.connect)
   web.py        canvas: JSON API, live event stream, static files
   web/          the built canvas (from frontend/)
   doctor.py     hardware check: GPUs, PyTorch devices, fixes

@@ -10,7 +10,7 @@ export function Activity({ log }: { log: LogEntry[] }) {
       <ol>
         {[...log].reverse().slice(0, 60).map((c, i) => (
           <li key={`${c.ts}-${i}`}>
-            <span className={`who who-${c.author}`}>{c.author === "agent" ? "AI" : c.author}</span>
+            <span className={`who who-${c.author}`}>{c.author === "agent" ? "AI" : c.author === "python" ? "Python" : c.author}</span>
             <span className="what">{c.summary}</span>
             <span className="when">{timeText(c.ts)}</span>
           </li>

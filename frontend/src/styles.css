@@ -731,6 +731,10 @@ button.link {
   background: color-mix(in srgb, var(--agent) 14%, #fff);
   color: var(--agent);
 }
+.who-python {
+  background: #ccfbf1;
+  color: #0f766e;
+}
 
 /* ---------- modals, toasts ---------- */
 .modal-backdrop {

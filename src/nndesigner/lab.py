@@ -296,6 +296,11 @@ class Lab:
                 b.parent.mkdir(parents=True, exist_ok=True)
                 (shutil.copy2 if keep else shutil.move)(a, b)
 
+    def weights_state(self, doc_id: str | None) -> dict | None:
+        """The saved weights of a graph (a state dict on the CPU), or None."""
+        doc = self.ws.get(doc_id)
+        return self._load_state(doc.id) if self.weights_meta(doc.id) else None
+
     def forget_weights(self, doc_id: str, author: str = "user") -> str | None:
         """Move a graph's weights to the trash (training starts over from random)."""
         with self._lock:
@@ -682,17 +687,26 @@ class Lab:
         }
 
     # ----- looking inside: attention for a prompt ---------------------------
-    def attention(self, doc_id: str | None, node: str, block: str | None = None, prompt: str = "",
+    def attention(self, doc_id: str | None, node: str | None = None, block: str | None = None, prompt: str = "",
                   max_tokens: int = 48) -> dict:
         """Run ``prompt`` through the model and return the attention
         probabilities that the Softmax ``node`` produces: for every call of
-        its block (each layer) and every head, a [query, key] grid."""
+        its block (each layer) and every head, a [query, key] grid. Without
+        a node, the first attention Softmax in the model."""
         import torch
 
         from . import service
         from .compile import GraphModule
 
         doc = self.ws.get(doc_id)
+        if node is None:
+            if not doc.editable:
+                raise LabError(f"{doc.id!r} is a read-only structure view")
+            found = find_attention(doc.graph, doc.inference)
+            if not found:
+                raise LabError("no attention probabilities to show: this graph has no Softmax over "
+                               "[batch, heads, query, key] (fused SelfAttention keeps them inside)")
+            block, node = found[0]
         tok, lm = self.tokenizer(doc)
         try:
             graph, inf = service.graph_at(doc, block)

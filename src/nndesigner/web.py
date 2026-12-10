@@ -4,10 +4,14 @@ served from the same local app as the MCP endpoint.
 Requests must come from the server's own origin (checked through the Host and
 Origin headers, and JSON bodies only), so other websites open in the browser
 cannot drive the API.
+
+The Python client (``nndesigner.connect``) uses the same API; it sends
+``X-NNDesigner-Client: python`` so its changes show as Python's in the canvas.
 """
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -39,8 +43,13 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
             return JSONResponse({"error": "send JSON"}, status_code=415)
         return None
 
+    def author_of(request: Request) -> str:
+        """Who a change is from, for the activity log: the canvas, or a Python script."""
+        return "python" if request.headers.get("x-nndesigner-client") == "python" else "user"
+
     def route(path: str, method: str = "GET"):
-        """Register a JSON API route; ValueErrors become 400s with their message."""
+        """Register a JSON API route; ValueErrors become 400s with their message.
+        The handler gets the body with ``author`` set by the server, never the client."""
         def deco(fn):
             async def endpoint(request: Request) -> Response:
                 bad = refuse(request, write=method == "POST")
@@ -54,6 +63,7 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
                         return JSONResponse({"error": "invalid JSON"}, status_code=400)
                     if not isinstance(body, dict):
                         return JSONResponse({"error": "expected a JSON object"}, status_code=400)
+                body["author"] = author_of(request)
                 try:
                     result = await anyio.to_thread.run_sync(lambda: fn(request.path_params, body))
                 except KeyError as e:
@@ -99,39 +109,39 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
         name = body.get("name") or None
         graph = build_template(template, body.get("options"), body.get("preset"), name) if template \
             else Graph(name or "untitled")
-        doc = ws.add_document(name or graph.name, graph, author="user")
+        doc = ws.add_document(name or graph.name, graph, author=body["author"])
         return doc_view(doc.id)
 
     @route("/api/import", "POST")
     def import_model(params, body):
         r = import_from_hub(str(body["source"]))
-        doc = ws.add_document(r.repo_id.split("/")[-1], r.graph, structure=r.tree, info=r.info(), author="user")
+        doc = ws.add_document(r.repo_id.split("/")[-1], r.graph, structure=r.tree, info=r.info(), author=body["author"])
         return doc_view(doc.id)
 
     @route("/api/open", "POST")
     def open_design(params, body):
         name = str(body.get("filename") or "graph").rsplit(".", 1)[0]
-        doc = ws.add_design(body["design"], name, author="user")
+        doc = ws.add_design(body["design"], name, author=body["author"])
         return doc_view(doc.id)
 
     @route("/api/graphs/{doc_id}/rename", "POST")
     def rename_graph(params, body):
-        doc = ws.rename_document(params["doc_id"], str(body["name"]), author="user")
+        doc = ws.rename_document(params["doc_id"], str(body["name"]), author=body["author"])
         return doc_view(doc.id)
 
     @route("/api/graphs/{doc_id}/duplicate", "POST")
     def duplicate_graph(params, body):
-        doc = ws.duplicate_document(params["doc_id"], body.get("name") or None, author="user")
+        doc = ws.duplicate_document(params["doc_id"], body.get("name") or None, author=body["author"])
         return doc_view(doc.id)
 
     @route("/api/graphs/{doc_id}/delete", "POST")
     def delete_graph(params, body):
-        trash = ws.delete_document(params["doc_id"], author="user")
+        trash = ws.delete_document(params["doc_id"], author=body["author"])
         return {"trash": trash.name if trash else None, "state": service.state_json(ws)}
 
     @route("/api/trash/restore", "POST")
     def restore(params, body):
-        doc = ws.restore_from_trash(str(body["trash"]), author="user")
+        doc = ws.restore_from_trash(str(body["trash"]), author=body["author"])
         return doc_view(doc.id)
 
     # ----- the language-model stack: tokenizer, training, generation ------
@@ -143,7 +153,7 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
 
     @route("/api/graphs/{doc_id}/attention", "POST")
     def attention(params, body):
-        return lab.attention(params["doc_id"], str(body["node"]), body.get("block") or None,
+        return lab.attention(params["doc_id"], body.get("node") or None, body.get("block") or None,
                              str(body.get("prompt") or ""), int(body.get("max_tokens") or 48))
 
     @route("/api/graphs/{doc_id}/stack")
@@ -155,7 +165,7 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
         size = body.get("vocab_size")
         lab.set_tokenizer(params["doc_id"], str(body["kind"]), vocab_size=int(size) if size else None,
                           dataset=body.get("dataset") or None, repo=body.get("repo") or None,
-                          fit_model=bool(body.get("fit_model")), author="user")
+                          fit_model=bool(body.get("fit_model")), author=body["author"])
         return {"stack": lab.stack(params["doc_id"]), "doc": doc_view(params["doc_id"])}
 
     @route("/api/graphs/{doc_id}/tokenize", "POST")
@@ -170,7 +180,7 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
             settings = body.get("settings") or {}
             if not isinstance(settings, dict):
                 raise ValueError("settings must be an object")
-            lab.start(params["doc_id"], settings, fresh=bool(body.get("fresh")), author="user")
+            lab.start(params["doc_id"], settings, fresh=bool(body.get("fresh")), author=body["author"])
         return lab.stack(params["doc_id"])
 
     @route("/api/training")
@@ -189,7 +199,7 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
 
     @route("/api/graphs/{doc_id}/weights/forget", "POST")
     def forget(params, body):
-        lab.forget_weights(params["doc_id"], author="user")
+        lab.forget_weights(params["doc_id"], author=body["author"])
         return lab.stack(params["doc_id"])
 
     @route("/api/datasets")
@@ -203,7 +213,7 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
 
     @route("/api/graphs/{doc_id}/activate", "POST")
     def activate(params, body):
-        ws.use(params["doc_id"])
+        ws.use(params["doc_id"], body["author"])
         return {"ok": True}
 
     @route("/api/graphs/{doc_id}/forward", "POST")
@@ -213,31 +223,57 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
 
     @route("/api/graphs/{doc_id}/edit", "POST")
     def edit(params, body):
-        doc_id, block, a = params["doc_id"], body.get("block"), body["action"]
+        doc_id, block, a, who = params["doc_id"], body.get("block"), body["action"], body["author"]
         result: Any = None
         if a == "add_layer":
             result = ws.add_layer(body["op"], body.get("params"), body.get("inputs"), body.get("id"), block,
-                                  doc_id, "user", body.get("pos"), bool(body.get("insert")))
+                                  doc_id, who, body.get("pos"), bool(body.get("insert")))
         elif a == "connect":
-            ws.connect(body["src"], body["dst"], body.get("port"), block, doc_id, "user", bool(body.get("replace")))
+            ws.connect(body["src"], body["dst"], body.get("port"), block, doc_id, who, bool(body.get("replace")))
         elif a == "remove":
             for target in body["targets"]:
-                ws.remove(target, block, doc_id, "user")
+                ws.remove(target, block, doc_id, who)
         elif a == "set_params":
-            ws.set_params(body["node"], body["params"], block, doc_id, "user")
+            ws.set_params(body["node"], body["params"], block, doc_id, who)
         elif a == "rename":
-            ws.rename(body["node"], body["new_id"], block, doc_id, "user")
+            ws.rename(body["node"], body["new_id"], block, doc_id, who)
         elif a == "create_block":
-            result = ws.create_block(body["name"], int(body.get("inputs", 1)), doc_id, "user")
+            result = ws.create_block(body["name"], int(body.get("inputs", 1)), doc_id, who)
         elif a == "layout":
-            ws.set_positions(body["positions"], block, doc_id, "user")
+            ws.set_positions(body["positions"], block, doc_id, who)
         elif a in ("undo", "redo"):
-            result = getattr(ws, a)(doc_id, int(body.get("steps", 1)), "user")
+            result = getattr(ws, a)(doc_id, int(body.get("steps", 1)), who)
         elif a == "resize":
-            result = service.resize_document(ws, doc_id, body["options"], "user")
+            result = service.resize_document(ws, doc_id, body["options"], who)
         else:
             raise ValueError(f"unknown action {a!r}")
         return {"result": result, "doc": doc_view(doc_id)}
+
+    # ----- trained weights, for the Python client --------------------------
+    async def weights(request: Request) -> Response:
+        """The graph's trained weights as a PyTorch state dict (torch.save bytes)."""
+        bad = refuse(request)
+        if bad:
+            return bad
+        import torch
+
+        def read() -> bytes | None:
+            state = lab.weights_state(request.path_params["doc_id"])
+            if state is None:
+                return None
+            buf = io.BytesIO()
+            torch.save(state, buf)
+            return buf.getvalue()
+
+        try:
+            data = await anyio.to_thread.run_sync(read)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        if data is None:
+            return JSONResponse({"error": "this graph has no trained weights yet"}, status_code=404)
+        return Response(data, media_type="application/octet-stream")
+
+    mcp.custom_route("/api/graphs/{doc_id}/weights", methods=["GET"], include_in_schema=False)(weights)
 
     # ----- live events -----------------------------------------------------
     async def events(request: Request) -> Response:

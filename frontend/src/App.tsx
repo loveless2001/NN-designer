@@ -21,7 +21,12 @@ import { layoutPositions } from "./layout";
 import type { Catalog, Doc, ForwardResult, Graph, Inference, RunInfo, StackInfo, State } from "./types";
 
 type ToastAction = { label: string; run: () => void };
-type Toast = { id: number; kind: "info" | "error" | "agent" | "ok"; text: string; action?: ToastAction };
+type Toast = { id: number; kind: "info" | "error" | "agent" | "python" | "ok"; text: string; action?: ToastAction };
+/** Changes that arrive from elsewhere: a coding agent (MCP) or a Python script (nndesigner.connect). */
+const REMOTE: Record<string, { kind: "agent" | "python"; name: string }> = {
+  agent: { kind: "agent", name: "Agent" },
+  python: { kind: "python", name: "Python" },
+};
 
 const viewGraph = (d: Doc | null, block: string | null): Graph | undefined =>
   block ? d?.graph?.blocks?.[block] : d?.graph;
@@ -155,9 +160,12 @@ export default function App() {
           }
           if (ev.type === "created" || ev.type === "activated") {
             await refreshState();
-            if (ev.author === "agent" && followRef.current && ev.doc !== docRef.current?.id) {
+            const from = REMOTE[ev.author ?? ""];
+            // Follow the agent when asked to; a script's show() always switches
+            const go = from && (followRef.current || (from.kind === "python" && ev.type === "activated"));
+            if (go && ev.doc !== docRef.current?.id) {
               await openDoc(ev.doc, false);
-              toast("agent", ev.type === "created" ? `Agent created ${ev.doc}` : `Agent switched to ${ev.doc}`);
+              toast(from.kind, `${from.name} ${ev.type === "created" ? "created" : "switched to"} ${ev.doc}`);
             }
             return;
           }
@@ -167,7 +175,8 @@ export default function App() {
               const renamed = await api<Doc>(`/api/graphs/${ev.new}`);
               setDoc((current) => (current?.id === ev.doc ? renamed : current));
             }
-            if (ev.author === "agent") toast("agent", `Agent renamed ${ev.doc} to ${ev.new}`);
+            const from = REMOTE[ev.author ?? ""];
+            if (from) toast(from.kind, `${from.name} renamed ${ev.doc} to ${ev.new}`);
             return;
           }
           if (ev.type === "deleted") {
@@ -176,9 +185,10 @@ export default function App() {
               if (s.active) await openDoc(s.active, false);
               else setDoc(null);
             }
-            if (ev.author === "agent") {
+            const from = REMOTE[ev.author ?? ""];
+            if (from) {
               const trash = ev.trash;
-              toast("agent", `Agent moved ${ev.doc} to the trash`, trash ? { label: "Undo", run: () => restoreRef.current(trash) } : undefined);
+              toast(from.kind, `${from.name} moved ${ev.doc} to the trash`, trash ? { label: "Undo", run: () => restoreRef.current(trash) } : undefined);
             }
             return;
           }
@@ -186,13 +196,14 @@ export default function App() {
           if (ev.type === "changed") refreshState();
           if (!cur || ev.doc !== cur.id) return;
           const next = await api<Doc>(`/api/graphs/${cur.id}`);
-          if (ev.type === "changed" && ev.author === "agent") {
+          const from = REMOTE[ev.author ?? ""];
+          if (ev.type === "changed" && from) {
             const changed = changedNodes(viewGraph(cur, blockRef.current), viewGraph(next, blockRef.current));
             if (changed.size) {
               setFlash(changed);
               setTimeout(() => setFlash(new Set()), 2600);
             }
-            toast("agent", ev.summary ?? "changed the graph");
+            toast(from.kind, ev.summary ?? "changed the graph");
           }
           setDoc(next);
         } catch {
@@ -739,6 +750,7 @@ export default function App() {
         {toasts.map((t) => (
           <div key={t.id} className={`toast ${t.kind}`}>
             {t.kind === "agent" && <span className="who who-agent">AI</span>}
+            {t.kind === "python" && <span className="who who-python">Python</span>}
             {t.text}
             {t.action && (
               <button
