@@ -16,8 +16,7 @@ python -m venv .venv
 .venv\Scripts\nndesigner serve --open
 ```
 
-The server listens on localhost only and saves graphs to `./nnd_workspace`.
-Connect Claude Code with:
+The server listens on localhost only. Connect Claude Code with:
 
 ```powershell
 claude mcp add --transport http nn-designer http://127.0.0.1:8765/mcp
@@ -43,6 +42,29 @@ the device models will run on. When the machine has a GPU that PyTorch
 cannot use (most often a CPU-only PyTorch on a machine with an NVIDIA card),
 it prints the command that fixes it for this environment. `--json` gives
 the same report for scripts, and `--quick` skips the checks.
+
+## Saving and opening
+
+Every change is saved as it happens, in a workspace folder: `NNDesigner` in
+your home folder, or `$NNDESIGNER_WORKSPACE`, or `--workspace <folder>`.
+Restart the server and your graphs, undo history and activity log are all
+still there.
+
+```
+NNDesigner/
+  graphs/<id>.json    the design files (one per graph)
+  history/<id>.json   undo/redo and change log, kept apart from the design
+  trash/              deleted graphs, restorable
+  exports/            PyTorch files written by export_code
+```
+
+A design file is plain JSON (`"format": "nndesigner", "version": 1`) that you
+can commit next to your code or send to someone. Use the **⋯** menu next to the
+graph picker to rename, duplicate, download or delete a graph, and **Open** (or
+drop a `.json` onto the window) to open one. Deleting moves the graph to the
+trash with its history, and the note that follows has an Undo button. Files
+from a newer version of NN Designer, and JSON that isn't a design, are refused
+with a reason. Opening a design file never runs code from it.
 
 ## The canvas
 
@@ -85,6 +107,8 @@ sites open in your browser cannot drive it.
 | `list_layers`, `list_templates` | Layer catalog (parameters, source papers) and model templates |
 | `new_graph`, `import_model` | Start empty, from a template, or from a Hugging Face link |
 | `list_graphs`, `use_graph`, `get_graph` | Switch between and read graphs: every layer with inputs, shape and parameter count |
+| `rename_graph`, `duplicate_graph`, `delete_graph` | Manage graphs; deleted ones go to the workspace trash |
+| `save_graph`, `open_graph` | Write a design file to, or open one from, an absolute path (for example in your repo) |
 | `add_layer`, `connect`, `remove`, `set_params`, `create_block` | Edit; each edit returns the new shapes and any errors |
 | `resize_model` | Rebuild a template-based or imported model at another size |
 | `history` | Change log (who changed what), undo, redo |
@@ -131,7 +155,7 @@ src/nndesigner/
   helpers.py    SelfAttention, PositionalEmbedding (copied into exports)
   templates.py  built-in architectures
   hub.py        Hugging Face import
-  store.py      workspace, undo/redo, change log, events
+  store.py      workspace, files, undo/redo, change log, events
   summary.py    text views for agents
   service.py    operations shared by the MCP tools and the canvas API
   mcp_server.py MCP tools

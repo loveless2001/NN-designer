@@ -119,7 +119,7 @@ def state_json(ws: Workspace) -> dict:
         else:
             entry.update(name=doc.id, params=(doc.structure or {}).get("params", 0), errors=0)
         graphs.append(entry)
-    return {"active": ws.active, "graphs": graphs}
+    return {"active": ws.active, "graphs": graphs, "workspace": str(ws.root.resolve()) if ws.root else None}
 
 
 def catalog_json() -> dict:

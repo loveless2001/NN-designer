@@ -110,3 +110,8 @@ export const QUICK_PARAMS: Record<string, Record<string, unknown>> = {
 export function timeText(ts: number): string {
   return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
+
+/** Only http(s) links: names and URLs can come from a shared design file. */
+export function safeUrl(url: unknown): string | undefined {
+  return typeof url === "string" && /^https?:\/\//i.test(url) ? url : undefined;
+}

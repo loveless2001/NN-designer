@@ -62,9 +62,20 @@ class Node:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Node":
+        # Files can come from anywhere: check the types, not just the keys.
+        if not isinstance(d.get("op"), str):
+            raise GraphError(f"node {d.get('id')!r} has no layer type")
+        params = d.get("params") or {}
+        if not isinstance(params, dict):
+            raise GraphError(f"node {d.get('id')!r}: params must be an object")
+        pos = d.get("pos")
+        ok_pos = isinstance(pos, (list, tuple)) and len(pos) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in pos)
+        label = d.get("label")
         return cls(
-            id=d["id"], op=d["op"], params=dict(d.get("params") or {}),
-            label=d.get("label"), pos=d.get("pos"),
+            id=d["id"], op=d["op"], params=dict(params),
+            label=label if isinstance(label, str) else None,
+            pos=[float(pos[0]), float(pos[1])] if ok_pos else None,
         )
 
 
@@ -200,7 +211,8 @@ class Graph:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Graph":
-        g = cls(name=d.get("name", "untitled"), meta=copy.deepcopy(d.get("meta") or {}))
+        meta = d.get("meta")
+        g = cls(name=str(d.get("name") or "untitled"), meta=copy.deepcopy(meta) if isinstance(meta, dict) else {})
         for nd in d.get("nodes", []):
             g.add_node(Node.from_dict(nd))
         for ed in d.get("edges", []):

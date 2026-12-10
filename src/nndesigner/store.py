@@ -3,10 +3,17 @@ log that records who made each edit, and change events for the canvas.
 
 Every edit runs on a copy of the graph and only replaces it if it succeeds,
 so a failed edit never leaves a half-changed graph behind.
+
+On disk a workspace is a folder:
+  graphs/<id>.json   each design, saved after every change (the shareable file)
+  history/<id>.json  its undo/redo states and change log, so they survive restarts
+  trash/             deleted graphs, with their history, until you restore them
 """
 from __future__ import annotations
 
+import copy
 import json
+import os
 import re
 import threading
 import time
@@ -18,7 +25,14 @@ from .graph import Edge, Graph, GraphError, Node, check_id
 from .ops import ParamError, get_op, validate_params
 from .shapes import Inference, infer
 
-MAX_HISTORY = 200
+MAX_HISTORY = 200  # undo states kept in memory
+SAVED_UNDO = 50  # undo/redo states kept on disk
+SAVED_LOG = 500  # change-log entries kept on disk
+FORMAT = "nndesigner"
+FORMAT_VERSION = 1
+MAX_FILE_BYTES = 50 * 2**20
+# Names Windows will not use for files, even with an extension.
+_DEVICE_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
 
 
 class EditError(ValueError):
@@ -56,17 +70,79 @@ class Document:
         return self._inference
 
     def to_dict(self) -> dict:
-        d: dict[str, Any] = {"id": self.id, "info": self.info}
+        """The design file: everything needed to open this graph elsewhere."""
+        d: dict[str, Any] = {"format": FORMAT, "version": FORMAT_VERSION, "id": self.id, "info": self.info}
         if self.graph is not None:
             d["graph"] = self.graph.to_dict()
         if self.structure is not None:
             d["structure"] = self.structure
         return d
 
+    def history_dict(self) -> dict:
+        return {"undo": self.undo_stack[-SAVED_UNDO:], "redo": self.redo_stack[-SAVED_UNDO:],
+                "log": [{"author": c.author, "summary": c.summary, "ts": c.ts} for c in self.log[-SAVED_LOG:]]}
+
+    def restore_history(self, h: dict | None) -> None:
+        if not isinstance(h, dict) or self.graph is None:
+            return
+        try:  # a damaged history file costs the history, never the graph
+            undo = [Graph.from_dict(x).to_dict() for x in h.get("undo") or []]
+            redo = [Graph.from_dict(x).to_dict() for x in h.get("redo") or []]
+            log = [Change(str(c["author"]), str(c["summary"]), float(c["ts"])) for c in h.get("log") or []]
+        except (KeyError, TypeError, ValueError, GraphError):
+            return
+        self.undo_stack, self.redo_stack, self.log = undo, redo, log + self.log
+
 
 def _slug(name: str) -> str:
-    s = re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-").lower()
-    return s or "graph"
+    """A graph id that is also a safe file name."""
+    s = re.sub(r"[^A-Za-z0-9_-]+", "-", str(name)).strip("-").lower()[:80] or "graph"
+    return f"{s}-graph" if s in _DEVICE_NAMES else s
+
+
+def parse_design(d: Any) -> tuple[Graph | None, dict | None, dict]:
+    """Read a design file's contents: (graph, structure, info). Also accepts a
+    bare graph ({"nodes": ..., "edges": ...}). Raises EditError with a reason."""
+    if not isinstance(d, dict):
+        raise EditError("not an NN Designer file: expected a JSON object")
+    if "format" in d:
+        if d["format"] != FORMAT:
+            raise EditError(f"not an NN Designer file (format {d['format']!r})")
+        version = d.get("version", FORMAT_VERSION)
+        if not isinstance(version, int) or version > FORMAT_VERSION:
+            raise EditError(f"this file was saved by a newer NN Designer (format version {version}); "
+                            "update NN Designer to open it")
+    elif "nodes" in d and "edges" in d:
+        d = {"graph": d}
+    if not d.get("graph") and not d.get("structure"):
+        raise EditError("not an NN Designer file: it has no graph")
+    try:
+        graph = Graph.from_dict(d["graph"]) if d.get("graph") else None
+    except GraphError as e:
+        raise EditError(f"the file's graph is invalid: {e}") from None
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise EditError(f"the file's graph is damaged ({type(e).__name__}: {e})") from None
+    structure = d.get("structure") if isinstance(d.get("structure"), dict) else None
+    info = d.get("info") if isinstance(d.get("info"), dict) else {}
+    return graph, structure, info
+
+
+def _write_json(path: Path, data: Any) -> None:
+    """Write via a temporary file, so a crash never leaves half a file behind."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> Any:
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise EditError(f"{path.name} is too large to be a design file")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        raise EditError(f"{path.name} is not a text file") from None
+    except ValueError as e:
+        raise EditError(f"{path.name} is not valid JSON: {e}") from None
 
 
 class Workspace:
@@ -81,7 +157,7 @@ class Workspace:
             for path in sorted((self.root / "graphs").glob("*.json")):
                 try:
                     self._load(path)
-                except (ValueError, KeyError, GraphError) as e:
+                except (OSError, ValueError) as e:  # EditError is a ValueError
                     print(f"skipping {path.name}: {e}")
 
     # ----- events --------------------------------------------------------
@@ -97,15 +173,21 @@ class Workspace:
                 pass
 
     # ----- documents -----------------------------------------------------
+    def _free_id(self, name: str) -> str:
+        base = _slug(name)
+        doc_id, i = base, 2
+        while doc_id in self.docs:
+            doc_id, i = f"{base}-{i}", i + 1
+        return doc_id
+
     def add_document(self, name: str, graph: Graph | None = None, structure: dict | None = None,
-                     info: dict | None = None, author: str = "user") -> Document:
+                     info: dict | None = None, author: str = "user", summary: str | None = None,
+                     history: dict | None = None) -> Document:
         with self.lock:
-            base = _slug(name)
-            doc_id, i = base, 2
-            while doc_id in self.docs:
-                doc_id, i = f"{base}-{i}", i + 1
+            doc_id = self._free_id(name)
             doc = Document(doc_id, graph=graph, structure=structure, info=info or {})
-            doc.log.append(Change(author, f"created {doc_id}"))
+            doc.restore_history(history)
+            doc.log.append(Change(author, summary or f"created {doc_id}"))
             self.docs[doc_id] = doc
             self.active = doc_id
             self._save(doc)
@@ -178,6 +260,7 @@ class Workspace:
                 dst.append(doc.graph.to_dict())
                 restored = Graph.from_dict(src.pop())
                 _carry_positions(doc.graph, restored)  # undo changes the design, not the layout
+                restored.name = doc.graph.name  # ... nor the name, which is set by renaming the file
                 doc.graph = restored
                 done += 1
             if done:
@@ -300,22 +383,148 @@ class Workspace:
             for nid, pos in positions.items():
                 if nid in t.nodes:
                     t.nodes[nid].pos = [float(pos[0]), float(pos[1])] if pos else None
-            self._save(doc)
+            self._save(doc, history=False)
             self._emit({"type": "layout", "doc": doc.id, "author": author, "block": block})
 
+    # ----- graphs as files -----------------------------------------------
+    def rename_document(self, doc_id: str, new_name: str, author: str = "user") -> Document:
+        """Rename a graph: its id, its file and its display name."""
+        with self.lock:
+            doc = self.get(doc_id)
+            new_name = str(new_name).strip()
+            new_id = _slug(new_name)
+            if not new_name:
+                raise EditError("give the graph a name")
+            if new_id != doc.id and new_id in self.docs:
+                raise EditError(f"there is already a graph called {new_id!r}")
+            old = doc.id
+            if doc.graph is not None:
+                doc.graph.name = new_name
+            doc.id = new_id
+            self.docs = {(new_id if k == old else k): v for k, v in self.docs.items()}
+            if self.active == old:
+                self.active = new_id
+            doc.log.append(Change(author, f"renamed {old} -> {new_id}"))
+            self._save(doc)
+            if new_id != old:
+                self._remove_files(old)
+            self._emit({"type": "renamed", "doc": old, "new": new_id, "author": author})
+            return doc
+
+    def duplicate_document(self, doc_id: str, new_name: str | None = None, author: str = "user") -> Document:
+        """Copy a graph under a new name ("save as"); the copy becomes active."""
+        with self.lock:
+            src = self.get(doc_id)
+            name = (new_name or "").strip() or f"{src.id}-copy"
+            graph = src.graph.copy() if src.graph is not None else None
+            if graph is not None:
+                graph.name = name if new_name else self._free_id(name)
+            return self.add_document(name, graph, copy.deepcopy(src.structure), copy.deepcopy(src.info),
+                                     author, summary=f"duplicated from {src.id}")
+
+    def delete_document(self, doc_id: str, author: str = "user") -> Path | None:
+        """Move a graph to the workspace's trash folder (with its history);
+        open_file on that path restores it. Returns the trash file."""
+        with self.lock:
+            doc = self.get(doc_id)
+            trash_file = None
+            if self.root:
+                trash = self.root / "trash"
+                trash.mkdir(exist_ok=True)
+                stem = f"{doc.id}-{time.strftime('%Y%m%d-%H%M%S')}"
+                trash_file, i = trash / f"{stem}.json", 2
+                while trash_file.exists():
+                    trash_file, i = trash / f"{stem}-{i}.json", i + 1
+                _write_json(trash_file, {**doc.to_dict(), "history": doc.history_dict()})
+                self._remove_files(doc.id)
+            del self.docs[doc.id]
+            if self.active == doc.id:
+                self.active = next(reversed(self.docs), None)
+            self._emit({"type": "deleted", "doc": doc.id, "author": author,
+                        "trash": trash_file.name if trash_file else None})
+            return trash_file
+
+    def open_file(self, path: str | Path, author: str = "user") -> Document:
+        """Open a design file as a new graph. A file from this workspace's trash
+        is restored: it gets its history back and leaves the trash."""
+        p = Path(path)
+        if not p.is_file():
+            raise EditError(f"no file at {p}")
+        d = read_json(p)
+        trash = (self.root / "trash").resolve() if self.root else None
+        from_trash = trash is not None and p.resolve().parent == trash
+        doc = self.add_design(d, p.stem, author, from_trash)
+        if from_trash:
+            p.unlink(missing_ok=True)
+        return doc
+
+    def restore_from_trash(self, name: str, author: str = "user") -> Document:
+        if not self.root or not re.fullmatch(r"[A-Za-z0-9_.-]+\.json", name):
+            raise EditError(f"no trashed graph {name!r}")
+        return self.open_file(self.root / "trash" / name, author)
+
+    def add_design(self, d: Any, name_hint: str = "graph", author: str = "user",
+                   restore: bool = False) -> Document:
+        """Add a graph from a design file's parsed contents."""
+        graph, structure, info = parse_design(d)
+        name = d.get("id") if isinstance(d.get("id"), str) else None
+        name = name or (graph.name if graph is not None else None) or name_hint
+        history = d.get("history") if restore else None
+        what = "restored" if restore else "opened"
+        return self.add_document(name, graph, structure, info, author, summary=f"{what} {name}", history=history)
+
+    def save_file(self, doc_id: str | None, path: str | Path) -> Path:
+        """Write a graph's design file somewhere else. Only overwrites a file
+        that is itself an NN Designer file."""
+        doc = self.get(doc_id)
+        p = Path(path)
+        if p.suffix.lower() != ".json":
+            raise EditError("design files are .json files: give a path ending in .json")
+        if not p.parent.is_dir():
+            raise EditError(f"the folder {p.parent} does not exist")
+        if p.exists():
+            try:
+                existing = read_json(p)
+            except (OSError, EditError):
+                existing = None
+            if not (isinstance(existing, dict) and existing.get("format") == FORMAT):
+                raise EditError(f"{p} exists and is not an NN Designer file, so it was not overwritten")
+        _write_json(p, doc.to_dict())
+        return p
+
     # ----- persistence ---------------------------------------------------
-    def _save(self, doc: Document) -> None:
+    def _save(self, doc: Document, history: bool = True) -> None:
         if not self.root:
             return
-        path = self.root / "graphs" / f"{doc.id}.json"
-        path.write_text(json.dumps(doc.to_dict(), indent=1), encoding="utf-8")
+        _write_json(self.root / "graphs" / f"{doc.id}.json", doc.to_dict())
+        if history:
+            (self.root / "history").mkdir(exist_ok=True)
+            _write_json(self.root / "history" / f"{doc.id}.json", doc.history_dict())
+
+    def _remove_files(self, doc_id: str) -> None:
+        if self.root:
+            for folder in ("graphs", "history"):
+                (self.root / folder / f"{doc_id}.json").unlink(missing_ok=True)
 
     def _load(self, path: Path) -> None:
-        d = json.loads(path.read_text(encoding="utf-8"))
-        graph = Graph.from_dict(d["graph"]) if d.get("graph") else None
-        doc = Document(d["id"], graph=graph, structure=d.get("structure"), info=d.get("info") or {})
+        graph, structure, info = parse_design(read_json(path))
+        doc_id = _slug(path.stem)  # the file name is the id, and always a safe one
+        if doc_id in self.docs:
+            raise EditError(f"another file already uses the id {doc_id!r}")
+        doc = Document(doc_id, graph=graph, structure=structure, info=info)
+        history = self.root / "history" / f"{path.stem}.json" if self.root else None
+        if history and history.is_file():
+            try:
+                doc.restore_history(read_json(history))
+            except (OSError, EditError):
+                pass
         self.docs[doc.id] = doc
         self.active = self.active or doc.id
+        if path.stem != doc_id:  # a file copied in by hand, e.g. "My Net.json": give it its id's name
+            self._save(doc)
+            path.unlink(missing_ok=True)
+            if history:
+                history.unlink(missing_ok=True)
 
 
 def _target(g: Graph, block: str | None) -> Graph:

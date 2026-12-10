@@ -1,15 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
 import { api, subscribe } from "./api";
 import { Canvas } from "./components/Canvas";
 import { GraphInspector, NodeInspector } from "./components/Inspector";
 import { Palette } from "./components/Palette";
-import { Activity, ExportModal, ImportModal, NewBlockModal, NewGraphModal, StructureView } from "./components/Panels";
+import {
+  Activity,
+  ExportModal,
+  ImportModal,
+  Menu,
+  NewBlockModal,
+  NewGraphModal,
+  PromptModal,
+  StructureView,
+} from "./components/Panels";
 import { fullCount, humanCount, QUICK_PARAMS, shapeText } from "./format";
 import { layoutPositions } from "./layout";
 import type { Catalog, Doc, ForwardResult, Graph, Inference, State } from "./types";
 
-type Toast = { id: number; kind: "info" | "error" | "agent" | "ok"; text: string };
+type ToastAction = { label: string; run: () => void };
+type Toast = { id: number; kind: "info" | "error" | "agent" | "ok"; text: string; action?: ToastAction };
 
 const viewGraph = (d: Doc | null, block: string | null): Graph | undefined =>
   block ? d?.graph?.blocks?.[block] : d?.graph;
@@ -38,7 +48,9 @@ export default function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [flash, setFlash] = useState<Set<string>>(new Set());
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [modal, setModal] = useState<"new" | "import" | "export" | "block" | null>(null);
+  const [modal, setModal] = useState<"new" | "import" | "export" | "block" | "rename" | null>(null);
+  const [fileDrag, setFileDrag] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
   const [follow, setFollow] = useState(true);
   const [live, setLive] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -52,11 +64,13 @@ export default function App() {
   blockRef.current = block;
   followRef.current = follow;
 
-  const toast = useCallback((kind: Toast["kind"], text: string) => {
+  const toast = useCallback((kind: Toast["kind"], text: string, action?: ToastAction) => {
     const id = Date.now() + Math.random();
-    setToasts((t) => [...t.slice(-3), { id, kind, text }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 6500 : 3800);
+    setToasts((t) => [...t.slice(-3), { id, kind, text, action }]);
+    const ms = action ? 9000 : kind === "error" ? 6500 : 3800;
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), ms);
   }, []);
+  const dismiss = (id: number) => setToasts((t) => t.filter((x) => x.id !== id));
 
   const refreshState = useCallback(async () => {
     const s = await api<State>("/api/state");
@@ -103,6 +117,24 @@ export default function App() {
             if (ev.author === "agent" && followRef.current && ev.doc !== docRef.current?.id) {
               await openDoc(ev.doc, false);
               toast("agent", ev.type === "created" ? `Agent created ${ev.doc}` : `Agent switched to ${ev.doc}`);
+            }
+            return;
+          }
+          if (ev.type === "renamed") {
+            await refreshState();
+            if (ev.doc === docRef.current?.id && ev.new) setDoc(await api<Doc>(`/api/graphs/${ev.new}`));
+            if (ev.author === "agent") toast("agent", `Agent renamed ${ev.doc} to ${ev.new}`);
+            return;
+          }
+          if (ev.type === "deleted") {
+            const s = await refreshState();
+            if (ev.doc === docRef.current?.id) {
+              if (s.active) await openDoc(s.active, false);
+              else setDoc(null);
+            }
+            if (ev.author === "agent") {
+              const trash = ev.trash;
+              toast("agent", `Agent moved ${ev.doc} to the trash`, trash ? { label: "Undo", run: () => restoreRef.current(trash) } : undefined);
             }
             return;
           }
@@ -207,6 +239,94 @@ export default function App() {
     setTidyCount((c) => c + 1);
   };
 
+  // ----- graphs as files ---------------------------------------------------
+  const restore = async (trash: string) => {
+    try {
+      showDoc(await api<Doc>("/api/trash/restore", { trash }));
+      await refreshState();
+      toast("ok", "Restored from the trash");
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+  const restoreRef = useRef(restore);
+  restoreRef.current = restore;
+
+  const renameGraph = async (name: string) => {
+    if (!doc) return false;
+    try {
+      setDoc(await api<Doc>(`/api/graphs/${doc.id}/rename`, { name }));
+      await refreshState();
+      return true;
+    } catch (e) {
+      toast("error", (e as Error).message);
+      return false;
+    }
+  };
+
+  const duplicateGraph = async () => {
+    if (!doc) return;
+    try {
+      const copy = await api<Doc>(`/api/graphs/${doc.id}/duplicate`, {});
+      showDoc(copy);
+      await refreshState();
+      toast("ok", `Copied to ${copy.id}`);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const downloadGraph = async () => {
+    if (!doc) return;
+    try {
+      const design = await api<unknown>(`/api/graphs/${doc.id}/file`);
+      const blob = new Blob([JSON.stringify(design, null, 1)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      Object.assign(document.createElement("a"), { href: url, download: `${doc.id}.json` }).click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const deleteGraph = async () => {
+    if (!doc) return;
+    const id = doc.id;
+    try {
+      const r = await api<{ trash: string | null; state: State }>(`/api/graphs/${id}/delete`, {});
+      setState(r.state);
+      if (r.state.active) await openDoc(r.state.active, false);
+      else setDoc(null);
+      const trash = r.trash;
+      toast("info", `Moved ${id} to the trash`, trash ? { label: "Undo", run: () => restore(trash) } : undefined);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  };
+
+  const openFile = async (file: File) => {
+    if (file.size > 50 * 2 ** 20) {
+      toast("error", `${file.name} is too large to be a design file`);
+      return;
+    }
+    let design: unknown;
+    try {
+      design = JSON.parse(await file.text());
+    } catch {
+      toast("error", `${file.name} is not a JSON file`);
+      return;
+    }
+    try {
+      showDoc(await api<Doc>("/api/open", { design, filename: file.name }));
+      await refreshState();
+      toast("ok", `Opened ${file.name}`);
+    } catch (e) {
+      toast("error", `${file.name}: ${(e as Error).message}`);
+    }
+  };
+
+  const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
+
   // Keyboard: undo / redo.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -237,11 +357,29 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      onDragOver={(e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        setFileDrag(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.relatedTarget) setFileDrag(false);
+      }}
+      onDrop={(e) => {
+        setFileDrag(false);
+        const f = e.dataTransfer.files?.[0];
+        if (!f) return;
+        e.preventDefault();
+        openFile(f);
+      }}
+    >
+      {fileDrag && <div className="drop-overlay">Drop a design file to open it</div>}
       <header className="topbar">
         <div className="brand">
-          <img src="/favicon.svg" alt="" />
-          NN Designer
+          <img src="/favicon.svg" alt="NN Designer" />
+          <span className="brand-name">NN Designer</span>
         </div>
         {state && state.graphs.length > 0 && (
           <select className="graph-select" value={doc?.id ?? ""} onChange={(e) => openDoc(e.target.value)}>
@@ -253,12 +391,38 @@ export default function App() {
             ))}
           </select>
         )}
+        {doc && (
+          <Menu
+            title="Graph actions"
+            items={[
+              { label: "Rename…", run: () => setModal("rename") },
+              { label: "Duplicate", run: duplicateGraph },
+              { label: "Download design file", run: downloadGraph },
+              { label: "Move to trash", run: deleteGraph, danger: true },
+            ]}
+            note={state?.workspace ? `Saved automatically in ${state.workspace}` : undefined}
+          />
+        )}
         <button className="btn" onClick={() => setModal("new")}>
           New
+        </button>
+        <button className="btn" title="Open a design file (.json)" onClick={() => fileInput.current?.click()}>
+          Open
         </button>
         <button className="btn" onClick={() => setModal("import")}>
           Import
         </button>
+        <input
+          ref={fileInput}
+          type="file"
+          accept=".json,application/json"
+          hidden
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (f) openFile(f);
+          }}
+        />
         <div className="spacer" />
         {doc?.editable && (
           <>
@@ -281,14 +445,21 @@ export default function App() {
         )}
         <label className="follow" title="Switch to graphs the agent creates or opens">
           <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
-          Follow agent
+          Follow<span className="wide-only"> agent</span>
         </label>
         <span className={`live ${live ? "on" : ""}`} title={live ? "Receiving live updates" : "Not connected"}>
           {live ? "live" : "offline"}
         </span>
       </header>
 
-      {!doc && <Welcome onNew={() => setModal("new")} onImport={() => setModal("import")} />}
+      {!doc && (
+        <Welcome
+          onNew={() => setModal("new")}
+          onImport={() => setModal("import")}
+          onOpen={() => fileInput.current?.click()}
+          workspace={state?.workspace ?? null}
+        />
+      )}
 
       {doc && !doc.editable && <StructureView doc={doc} />}
 
@@ -435,12 +606,34 @@ export default function App() {
       )}
       {modal === "export" && doc && <ExportModal doc={doc} onClose={() => setModal(null)} />}
       {modal === "block" && <NewBlockModal onCreate={newBlock} onClose={() => setModal(null)} />}
+      {modal === "rename" && doc && (
+        <PromptModal
+          title="Rename graph"
+          label="name"
+          initial={doc.graph?.name ?? doc.id}
+          help="Also renames its file in the workspace."
+          submit="Rename"
+          onSubmit={renameGraph}
+          onClose={() => setModal(null)}
+        />
+      )}
 
       <div className="toasts">
         {toasts.map((t) => (
           <div key={t.id} className={`toast ${t.kind}`}>
             {t.kind === "agent" && <span className="who who-agent">AI</span>}
             {t.text}
+            {t.action && (
+              <button
+                className="toast-action"
+                onClick={() => {
+                  dismiss(t.id);
+                  t.action!.run();
+                }}
+              >
+                {t.action.label}
+              </button>
+            )}
           </div>
         ))}
       </div>
@@ -448,7 +641,17 @@ export default function App() {
   );
 }
 
-function Welcome({ onNew, onImport }: { onNew: () => void; onImport: () => void }) {
+function Welcome({
+  onNew,
+  onImport,
+  onOpen,
+  workspace,
+}: {
+  onNew: () => void;
+  onImport: () => void;
+  onOpen: () => void;
+  workspace: string | null;
+}) {
   return (
     <div className="welcome">
       <h1>Design a neural network</h1>
@@ -462,7 +665,12 @@ function Welcome({ onNew, onImport }: { onNew: () => void; onImport: () => void 
           <b>Import from Hugging Face</b>
           <span>Paste a model link; only metadata is read</span>
         </button>
+        <button className="welcome-card" onClick={onOpen}>
+          <b>Open a design file</b>
+          <span>A .json saved from NN Designer, or drop one anywhere</span>
+        </button>
       </div>
+      {workspace && <p className="muted small">Graphs are saved automatically in {workspace}</p>}
       <p className="muted small">
         Working with a coding agent? Connect it with{" "}
         <code>claude mcp add --transport http nn-designer {window.location.origin}/mcp</code> and its edits appear here

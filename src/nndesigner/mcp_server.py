@@ -4,6 +4,7 @@ same app. Serve both with ``nndesigner serve`` (localhost only)."""
 from __future__ import annotations
 
 import functools
+import os
 import time
 from typing import Any, Literal
 
@@ -28,6 +29,9 @@ only set real design choices. Every edit returns the new shapes and any errors.
 Repeated structure lives in blocks: create_block, add layers with block=<name>,
 then add a layer of type 'Block' with params {"block": <name>, "repeat": n}.
 Imported large models can be shrunk with resize_model before test_forward.
+Graphs save themselves in the workspace after every change. To keep a design
+next to code, save_graph writes its file to an absolute path; open_graph reads
+one back. Deleted graphs go to the workspace's trash and can be reopened.
 """
 
 
@@ -39,7 +43,15 @@ def _tool_errors(fn):
             return fn(*args, **kwargs)
         except ValueError as e:
             raise ToolError(str(e)) from e
+        except OSError as e:  # file tools: say which file and why
+            raise ToolError(f"{e.strerror or e}: {e.filename}" if e.filename else str(e)) from e
     return wrapper
+
+
+def _absolute(path: str) -> str:
+    if not os.path.isabs(path):
+        raise ToolError(f"give an absolute path, not {path!r}: the server's working folder is not yours")
+    return path
 
 
 def create_server(ws: Workspace) -> MCPServer:
@@ -99,8 +111,8 @@ def create_server(ws: Workspace) -> MCPServer:
     def list_graphs() -> str:
         """List open graphs; the active one is marked with *."""
         if not ws.docs:
-            return "no graphs yet: use new_graph or import_model"
-        lines = []
+            return "no graphs yet: use new_graph, import_model or open_graph"
+        lines = [f"workspace: {ws.root.resolve()}"] if ws.root else []
         for doc in ws.docs.values():
             mark = "*" if doc.id == ws.active else " "
             if doc.editable:
@@ -115,6 +127,41 @@ def create_server(ws: Workspace) -> MCPServer:
     def use_graph(graph: str) -> str:
         """Make another open graph the active one."""
         return summary.graph_summary(ws.use(graph, author="agent"))
+
+    @tool
+    def rename_graph(new_name: str, graph: str | None = None) -> str:
+        """Rename a graph (the active one by default). Its id and file name
+        follow the new name."""
+        old = ws.get(graph).id
+        return f"renamed {old} -> {ws.rename_document(old, new_name, author='agent').id}"
+
+    @tool
+    def duplicate_graph(new_name: str | None = None, graph: str | None = None) -> str:
+        """Copy a graph under a new name, like "save as", and make the copy
+        the active graph. Useful before trying a risky change."""
+        src = ws.get(graph).id
+        return f"copied {src} to {ws.duplicate_document(src, new_name, author='agent').id} (now active)"
+
+    @tool
+    def delete_graph(graph: str) -> str:
+        """Delete a graph, named explicitly. It moves to the workspace's trash
+        folder; open_graph with the returned path brings it back."""
+        path = ws.delete_document(graph, author="agent")
+        return f"moved {graph} to the trash: {path}" if path else f"deleted {graph}"
+
+    @tool
+    def save_graph(path: str, graph: str | None = None) -> str:
+        """Write a graph's design file (JSON) to an absolute path, for example
+        next to your code. Only overwrites files NN Designer wrote. The graph
+        also stays in the workspace."""
+        doc = ws.get(graph)
+        return f"saved {doc.id} to {ws.save_file(doc.id, _absolute(path))}"
+
+    @tool
+    def open_graph(path: str) -> str:
+        """Open a design file from an absolute path (one written by save_graph,
+        downloaded from the canvas, or from the trash) as a new active graph."""
+        return summary.graph_summary(ws.open_file(_absolute(path), author="agent"))
 
     @tool
     def get_graph(graph: str | None = None, block: str | None = None, expand_blocks: bool = True) -> str:

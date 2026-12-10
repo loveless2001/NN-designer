@@ -148,11 +148,14 @@ export interface GraphEntry {
 export interface State {
   active: string | null;
   graphs: GraphEntry[];
+  workspace: string | null;
 }
 
 export interface WsEvent {
-  type: "created" | "changed" | "layout" | "activated";
+  type: "created" | "changed" | "layout" | "activated" | "renamed" | "deleted";
   doc: string;
+  new?: string; // renamed: the new id
+  trash?: string | null; // deleted: the trash file, for restoring
   author?: string;
   summary?: string;
   block?: string | null;

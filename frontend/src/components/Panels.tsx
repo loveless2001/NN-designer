@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { humanCount, timeText } from "../format";
 import type { Catalog, Doc, LogEntry, TreeNode } from "../types";
@@ -311,5 +311,106 @@ export function NewBlockModal({
         </button>
       </footer>
     </Modal>
+  );
+}
+
+export function PromptModal({
+  title,
+  label,
+  initial,
+  help,
+  submit,
+  onSubmit,
+  onClose,
+}: {
+  title: string;
+  label: string;
+  initial: string;
+  help?: string;
+  submit: string;
+  onSubmit: (value: string) => Promise<boolean>;
+  onClose: () => void;
+}) {
+  const [value, setValue] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const go = async () => {
+    if (!value.trim() || busy) return;
+    setBusy(true);
+    try {
+      if (await onSubmit(value.trim())) onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={title} onClose={onClose}>
+      <label className="field">
+        <span className="field-name">{label}</span>
+        <input
+          autoFocus
+          value={value}
+          onFocus={(e) => e.target.select()}
+          onChange={(e) => setValue(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && go()}
+        />
+        {help && <span className="field-doc">{help}</span>}
+      </label>
+      <footer>
+        <button className="btn" onClick={onClose}>
+          Cancel
+        </button>
+        <button className="btn primary" disabled={!value.trim() || busy} onClick={go}>
+          {submit}
+        </button>
+      </footer>
+    </Modal>
+  );
+}
+
+export interface MenuItem {
+  label: string;
+  run: () => void;
+  danger?: boolean;
+}
+
+/** A small dropdown that closes on outside clicks and Escape. */
+export function Menu({ items, note, title }: { items: MenuItem[]; note?: string; title: string }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => !wrap.current?.contains(e.target as Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    window.addEventListener("mousedown", away);
+    window.addEventListener("keydown", esc);
+    return () => {
+      window.removeEventListener("mousedown", away);
+      window.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  return (
+    <div className="menu-wrap" ref={wrap}>
+      <button className="btn icon" title={title} aria-label={title} aria-expanded={open} onClick={() => setOpen(!open)}>
+        ⋯
+      </button>
+      {open && (
+        <div className="menu" role="menu">
+          {items.map((it) => (
+            <button
+              key={it.label}
+              role="menuitem"
+              className={it.danger ? "danger" : ""}
+              onClick={() => {
+                setOpen(false);
+                it.run();
+              }}
+            >
+              {it.label}
+            </button>
+          ))}
+          {note && <div className="menu-note">{note}</div>}
+        </div>
+      )}
+    </div>
   );
 }

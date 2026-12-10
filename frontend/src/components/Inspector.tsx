@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CATEGORY_COLORS, fullCount, humanCount, shapeText } from "../format";
+import { CATEGORY_COLORS, fullCount, humanCount, safeUrl, shapeText } from "../format";
 import type { Catalog, Doc, GNode, Graph, Inference, NodeInfo, OpSpec } from "../types";
 import { ParamField } from "./ParamField";
 
@@ -191,9 +191,13 @@ export function GraphInspector({ doc, graph, inference, catalog, block, onResize
         <>
           <h4>Source</h4>
           <p>
-            <a href={source?.url ?? card?.url} target="_blank" rel="noreferrer">
-              {card?.repo_id ?? source?.url}
-            </a>
+            {safeUrl(source?.url ?? card?.url) ? (
+              <a href={safeUrl(source?.url ?? card?.url)} target="_blank" rel="noreferrer">
+                {card?.repo_id ?? source?.url}
+              </a>
+            ) : (
+              <span>{card?.repo_id ?? source?.url}</span>
+            )}
           </p>
           {card && (
             <p className="muted small">
@@ -253,9 +257,13 @@ export function GraphInspector({ doc, graph, inference, catalog, block, onResize
           <ul className="papers">
             {meta.papers.map((p) => (
               <li key={p.url}>
-                <a href={p.url} target="_blank" rel="noreferrer">
-                  {p.title}
-                </a>
+                {safeUrl(p.url) ? (
+                  <a href={safeUrl(p.url)} target="_blank" rel="noreferrer">
+                    {p.title}
+                  </a>
+                ) : (
+                  p.title
+                )}
               </li>
             ))}
           </ul>

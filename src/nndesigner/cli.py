@@ -3,24 +3,31 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import os
 import sys
 from pathlib import Path
 
 
+def default_workspace() -> Path:
+    """Where graphs live unless --workspace says otherwise: $NNDESIGNER_WORKSPACE,
+    else an NNDesigner folder in the home directory, so the same graphs show up
+    whichever folder the server is started from."""
+    env = os.environ.get("NNDESIGNER_WORKSPACE")
+    return Path(env).expanduser() if env else Path.home() / "NNDesigner"
+
+
 def _load_source(source: str, preset: str | None):
     """A template id, a saved graph .json file, or a Hugging Face link/repo."""
-    from .graph import Graph
     from .hub import import_from_hub
-    from .store import Document
+    from .store import Document, read_json, parse_design
     from .templates import TEMPLATES, build_template
 
     if source in TEMPLATES:
         return Document(source, graph=build_template(source, preset=preset))
     path = Path(source)
     if path.suffix == ".json" and path.exists():
-        import json
-        d = json.loads(path.read_text(encoding="utf-8"))
-        return Document(path.stem, graph=Graph.from_dict(d.get("graph", d)), structure=d.get("structure"))
+        graph, structure, info = parse_design(read_json(path))
+        return Document(path.stem, graph=graph, structure=structure, info=info)
     r = import_from_hub(source)
     return Document(r.repo_id.split("/")[-1], graph=r.graph, structure=r.tree, info=r.info())
 
@@ -32,7 +39,8 @@ def main(argv: list[str] | None = None) -> int:
     serve = sub.add_parser("serve", help="run the MCP server (and canvas API) on localhost")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
-    serve.add_argument("--workspace", default="nnd_workspace", help="folder for graphs and exports")
+    serve.add_argument("--workspace", help="folder for graphs and exports (default: $NNDESIGNER_WORKSPACE, "
+                                          "else NNDesigner in your home folder)")
     serve.add_argument("--open", action="store_true", help="open the canvas in your browser")
 
     sub.add_parser("templates", help="list built-in templates")
@@ -91,14 +99,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     from .web import add_web_routes
 
-    ws = Workspace(args.workspace)
+    workspace = Path(args.workspace).expanduser() if args.workspace else default_workspace()
+    ws = Workspace(workspace)
     mcp = create_server(ws)
     add_web_routes(mcp, ws, args.host, args.port)
     app = mcp.streamable_http_app(host=args.host)
     base = f"http://{args.host}:{args.port}"
     print(f"NN Designer canvas:     {base}/")
     print(f"MCP endpoint:           {base}/mcp")
-    print(f"workspace: {Path(args.workspace).resolve()} ({len(ws.docs)} graph(s) loaded)")
+    print(f"workspace: {workspace.resolve()} ({len(ws.docs)} graph(s) loaded)")
     print(f"connect Claude Code with:  claude mcp add --transport http nn-designer {base}/mcp")
     if args.open:
         import threading

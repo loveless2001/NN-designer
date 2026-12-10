@@ -59,6 +59,8 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
                     return JSONResponse({"error": f"missing field {e}"}, status_code=400)
                 except ValueError as e:
                     return JSONResponse({"error": str(e)}, status_code=400)
+                except OSError as e:
+                    return JSONResponse({"error": f"{e.strerror or e}: {e.filename or ''}"}, status_code=500)
                 return JSONResponse(result)
             mcp.custom_route(path, methods=[method], include_in_schema=False)(endpoint)
             return fn
@@ -80,6 +82,10 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
     def graph(params, body):
         return doc_view(params["doc_id"])
 
+    @route("/api/graphs/{doc_id}/file")
+    def design_file(params, body):
+        return ws.get(params["doc_id"]).to_dict()
+
     @route("/api/graphs/{doc_id}/code")
     def code(params, body):
         text, _ = service.export_code(ws, ws.get(params["doc_id"]))
@@ -99,6 +105,32 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
     def import_model(params, body):
         r = import_from_hub(str(body["source"]))
         doc = ws.add_document(r.repo_id.split("/")[-1], r.graph, structure=r.tree, info=r.info(), author="user")
+        return doc_view(doc.id)
+
+    @route("/api/open", "POST")
+    def open_design(params, body):
+        name = str(body.get("filename") or "graph").rsplit(".", 1)[0]
+        doc = ws.add_design(body["design"], name, author="user")
+        return doc_view(doc.id)
+
+    @route("/api/graphs/{doc_id}/rename", "POST")
+    def rename_graph(params, body):
+        doc = ws.rename_document(params["doc_id"], str(body["name"]), author="user")
+        return doc_view(doc.id)
+
+    @route("/api/graphs/{doc_id}/duplicate", "POST")
+    def duplicate_graph(params, body):
+        doc = ws.duplicate_document(params["doc_id"], body.get("name") or None, author="user")
+        return doc_view(doc.id)
+
+    @route("/api/graphs/{doc_id}/delete", "POST")
+    def delete_graph(params, body):
+        trash = ws.delete_document(params["doc_id"], author="user")
+        return {"trash": trash.name if trash else None, "state": service.state_json(ws)}
+
+    @route("/api/trash/restore", "POST")
+    def restore(params, body):
+        doc = ws.restore_from_trash(str(body["trash"]), author="user")
         return doc_view(doc.id)
 
     @route("/api/graphs/{doc_id}/activate", "POST")
