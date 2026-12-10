@@ -80,3 +80,32 @@ def test_mcp_tools_reject_misspelled_arguments(tmp_path):
     asyncio.run(mcp.call_tool("add_layer", {"op": "Input", "params": {"shape": ["B", 4]}, "id": "x"}))
     schema = mcp._tool_manager.get_tool("add_layer").parameters
     assert schema["additionalProperties"] is False
+
+
+def test_explain_shows_each_layers_code_and_weights(tmp_path):
+    from nndesigner.codegen import generate_code
+    from nndesigner.templates import build_template
+
+    ws, c = client(tmp_path)
+    ws.add_document("lm", build_template("llama", {"n_layers": 2}))
+    explain = lambda node, block=None: c.post("/api/graphs/lm/explain", json={"node": node, "block": block})  # noqa: E731
+
+    head = explain("lm_head").json()
+    assert "self.lm_head = nn.Linear(128, 256, bias=False)" in head["code"]
+    assert "self.lm_head.weight = self.embed_tokens.weight" in head["code"] and head["tied_to"] == "embed_tokens"
+    assert head["weights"] == [{"name": "weight", "shape": [256, 128], "count": 32768}]
+    assert "nn.ModuleList([DecoderLayer() for _ in range(2)])" in explain("layers").json()["code"]
+    assert "res1 = x + self_attn" in explain("res1", "DecoderLayer").json()["code"]
+
+    scores = explain("scores", "Attention").json()
+    assert scores["helper"]["name"] == "MatMul" and "def forward(self, a, b)" in scores["helper"]["source"]
+    assert scores["out"] == "[B, 4, T, T]" and scores["weights"] == []
+
+    # Every layer's constructor line is the one the exported file uses
+    code = generate_code(ws.get("lm").graph, ws.get("lm").inference)
+    for nid in ws.get("lm").graph.nodes:
+        init = [ln for ln in explain(nid).json()["code"].splitlines() if ln.startswith(f"self.{nid} = ")]
+        assert all(ln in code for ln in init), nid
+
+    assert explain("nope").status_code == 400
+    assert explain("scores", "NoSuchBlock").status_code == 400

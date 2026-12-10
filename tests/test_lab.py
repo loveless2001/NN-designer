@@ -160,6 +160,30 @@ def test_weights_follow_their_graph(tmp_path):
     assert not lab.generate("adder-two", "1+1=", max_new_tokens=2, seed=0)["trained"]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+@pytest.mark.parametrize("template", ["llama", "gpt"])
+def test_training_on_the_gpu(tmp_path, template):
+    # Every helper layer (RoPE, RepeatKV, CausalMask, PositionalEmbedding) must keep its tensors on the GPU
+    explicit = GraphModule(build_template(template, {"attention": "explicit"})).cuda().eval()
+    fused = GraphModule(build_template(template, {"attention": "fused"})).cuda().eval()
+    fused.load_state_dict(explicit.state_dict())
+    ids = torch.randint(0, 65, (2, 12), device="cuda")
+    with torch.no_grad():
+        assert torch.allclose(explicit(ids), fused(ids), atol=1e-4)
+
+    ws = Workspace(tmp_path)
+    lab = get_lab(ws)
+    options = TINY if template == "llama" else {"d_model": 32, "n_layers": 1, "n_heads": 2, "context": 32}
+    ws.add_document("toy", build_template(template, options))
+    lab.set_tokenizer("toy", "char", dataset="addition", fit_model=True)
+    lab.start("toy", {**QUICK, "steps": 30, "device": "auto"})  # auto picks the GPU
+    run = finish(lab)
+    assert run.summary()["device"].startswith("cuda")
+    assert run.history[-1]["loss"] < run.history[0]["loss"]
+    out = lab.generate("toy", "12+34=", max_new_tokens=3, seed=0)  # GPU-trained weights load for sampling
+    assert out["trained"] and len(out["tokens"]) == 3
+
+
 def test_training_refuses_graphs_that_are_not_language_models(tmp_path):
     ws = Workspace(tmp_path)
     ws.add_document("mlp", build_template("mlp"))
@@ -222,3 +246,55 @@ def test_canvas_api_for_the_stack(tmp_path):
     assert c.post(f"/api/graphs/{doc}/generate", json={"temperature": 9}).status_code == 400
     assert c.post(f"/api/graphs/{doc}/weights/forget", json={}).status_code == 200
     assert c.get(f"/api/graphs/{doc}/stack").json()["weights"] is None
+
+
+def test_attention_heatmap_reads_every_layer_and_head(tmp_path):
+    from nndesigner.lab import find_attention
+
+    ws = Workspace(tmp_path)
+    ws.add_document("two", build_template("llama", {**TINY, "n_layers": 2}))
+    lab = get_lab(ws)
+    assert find_attention(ws.get("two").graph, ws.get("two").inference) == [("Attention", "attn_weights")]
+
+    r = lab.attention("two", "attn_weights", "Attention", "12+28=40")
+    assert [t["text"] for t in r["tokens"]] == list("12+28=40") and not r["trained"]
+    assert [c["label"] for c in r["calls"]] == ["Layer 1", "Layer 2"] and r["n_heads"] == 2 and r["causal"]
+    for call in r["calls"]:
+        assert len(call["patterns"]) == 2 and all("tokens back" in p for p in call["patterns"])
+        for grid in call["heads"]:
+            t = torch.tensor(grid)
+            assert t.shape == (8, 8) and torch.allclose(t.sum(-1), torch.ones(8), atol=1e-3)
+            assert (t.triu(1) == 0).all()  # no token sees a later one
+    assert r["calls"][0]["heads"] != r["calls"][1]["heads"]  # each layer has its own weights
+
+    long = lab.attention("two", "attn_weights", "Attention", "1+2=3\n" * 20)
+    assert len(long["tokens"]) == 48 and "first 48 tokens" in long["note"]  # RoPE: no hard limit, so 48
+    gpt = {"vocab_size": 256, "d_model": 32, "n_layers": 1, "n_heads": 2, "context": 32}
+    ws.add_document("learned", build_template("gpt", gpt))  # a learned position table of 32
+    assert len(lab.attention("learned", "attn_weights", "Attention", "1+2=3\n" * 20)["tokens"]) == 32
+    for node, block, prompt, msg in [("scores", "Attention", "1+2", "Softmax whose output"),
+                                     ("q_proj", "Attention", "1+2", "Softmax whose output"),
+                                     ("attn_weights", None, "1+2", "no layer"),
+                                     ("attn_weights", "Attention", "1", "two tokens")]:
+        with pytest.raises(LabError, match=msg):
+            lab.attention("two", node, block, prompt)
+
+    # Fused attention keeps its weights inside one layer: say how to see them
+    ws.add_document("fused", build_template("gpt", {**gpt, "attention": "fused"}))
+    doc = ws.get("fused")
+    assert find_attention(doc.graph, doc.inference) == []
+    block, node = next((b, n) for b, g in doc.graph.blocks.items() for n, x in g.nodes.items() if x.op == "SelfAttention")
+    with pytest.raises(LabError, match="explicit"):
+        lab.attention("fused", node, block, "1+2")
+
+    # The canvas and agents reach the same thing
+    mcp = create_server(ws)
+    add_web_routes(mcp, ws, "127.0.0.1", 8765)
+    c = TestClient(mcp.streamable_http_app(host="127.0.0.1"), base_url="http://127.0.0.1:8765")
+    got = c.post("/api/graphs/two/attention", json={"node": "attn_weights", "block": "Attention", "prompt": "1+2=3"})
+    assert got.status_code == 200 and len(got.json()["calls"]) == 2
+    assert c.post("/api/graphs/two/attention", json={"node": "scores", "block": "Attention", "prompt": "1+2"}).status_code == 400
+    out = str(asyncio.run(mcp.call_tool("attention", {"prompt": "1+2=3", "graph": "two"})))
+    assert "Layer 2 head 2" in out and "UNTRAINED" in out and "tokens back" in out
+    with pytest.raises(Exception, match="fused"):
+        asyncio.run(mcp.call_tool("attention", {"prompt": "1+2=3", "graph": "fused"}))

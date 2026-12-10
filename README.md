@@ -47,6 +47,16 @@ cannot use (most often a CPU-only PyTorch on a machine with an NVIDIA card),
 it prints the command that fixes it for this environment. `--json` gives
 the same report for scripts, and `--quick` skips the checks.
 
+On Windows you can also train on the GPU from WSL, if PyTorch with CUDA is
+installed there. Run the server inside WSL, and open the canvas from Windows
+at `http://127.0.0.1:8765/` as usual (WSL forwards localhost):
+
+```bash
+python3 -m venv --system-site-packages ~/venvs/nndesigner   # reuses WSL's CUDA PyTorch
+~/venvs/nndesigner/bin/pip install -e /mnt/d/repo/NN-designer
+~/venvs/nndesigner/bin/nndesigner serve
+```
+
 ## Saving and opening
 
 Every change is saved as it happens. `--workspace <folder>` takes precedence
@@ -87,6 +97,11 @@ with a reason. Opening a design file never runs code from it.
   shapes, the equivalent PyTorch constructor and its paper. With nothing
   selected it shows the graph: totals, problems, source, and for templates and
   imports a form to rebuild the model at another size.
+- **Info cards**: click a layer to see what it does, its shapes, the PyTorch
+  code for it (the same lines "Export code" writes), its weights and, for the
+  custom layers, the code they run. Dragging never opens one; Escape or a click
+  on the canvas closes it. The tokenizer, sampling and training cards show
+  their code with your model's real numbers.
 - **Blocks** are reusable sub-graphs (like an `nn.Module` class). Double-click
   one to open it; the breadcrumb leads back out. A repeat count stacks copies.
 - **Agent edits** arrive live: the agent's changes glow, a note says what it
@@ -149,6 +164,15 @@ layer, then into its attention block, to see or change any step. The weights
 have the same names as the single `SelfAttention` layer (`attention: "fused"`),
 so a model trained one way loads the other way.
 
+Click `attn_weights` (the `Softmax` in the attention block) to see a heatmap of
+where each token looks, for a prompt you type: one grid per layer and head,
+each row a token and its attention over the tokens before it. Each head gets a
+short description of its habit, such as "looks for '+'" or "mostly looks at the
+previous token", and "See all heads" puts them side by side. In a small model
+trained on `addition`, heads of the first layer learn to find the `+` and the
+line break, and at the `=` heads of the last layer look back at the digits
+being added.
+
 ## MCP tools
 
 | Tool | What it does |
@@ -167,6 +191,7 @@ so a model trained one way loads the other way.
 | `list_datasets`, `add_dataset` | Built-in datasets, or add text (inline or from an absolute path) |
 | `train` | Start, check or stop training; can wait for it and report loss, speed and a sample |
 | `generate` | Sample text, with each token's probability and the alternatives it beat |
+| `attention` | Run a prompt and report where each layer's heads look, and what each head tends to do |
 
 Edits are atomic (a failed edit changes nothing) and recorded with their
 author, so the canvas can show which changes the agent made. Unknown or

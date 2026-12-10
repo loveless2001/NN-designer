@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -13,9 +13,10 @@ import {
 } from "@xyflow/react";
 import { CATEGORY_COLORS, shapeText } from "../format";
 import { layoutPositions, NODE_W } from "../layout";
-import type { Catalog, Graph, Inference } from "../types";
+import type { Catalog, Graph, Inference, RunInfo, StackInfo } from "../types";
 import { LayerNode, type LayerNodeType } from "./LayerNode";
-import { StageNode, type StageData, type StageNodeType } from "./StageNode";
+import { StageNode, type Stage, type StageData, type StageNodeType } from "./StageNode";
+import { InfoOverlay, LayerInfo, StageInfo } from "./InfoCard";
 
 const nodeTypes = { layer: LayerNode, stage: StageNode };
 type AnyNode = LayerNodeType | StageNodeType;
@@ -38,6 +39,10 @@ export interface CanvasProps {
   flash: Set<string>;
   viewKey: string;
   stages?: StageSpec | null;
+  docId: string;
+  block: string | null;
+  stack?: StackInfo | null;
+  run?: RunInfo | null;
   onSelect: (id: string | null) => void;
   onConnect: (src: string, dst: string, replace: boolean) => void;
   onDelete: (targets: string[]) => void;
@@ -147,6 +152,36 @@ export function Canvas(props: CanvasProps) {
     setNodes((ns) => ns.map((n) => (n.type === "stage" ? { ...n, data: stages[n.data.stage] } : n)));
   }, [stages, setNodes]);
 
+  // The info card: opened by a click on a node, never by a drag.
+  const [infoId, setInfoId] = useState<string | null>(null);
+  const dragEnded = useRef(0);
+  const closeInfo = useCallback(() => setInfoId(null), []);
+  useEffect(() => setInfoId(null), [viewKey]);
+  useEffect(() => {
+    if (infoId && selected !== infoId) setInfoId(null);
+  }, [selected, infoId]);
+  const infoContent = (() => {
+    if (!infoId) return null;
+    if (isStage(infoId)) {
+      return props.stack?.lm && stages ? (
+        <StageInfo stage={infoId.slice(1) as Stage} docId={props.docId} stack={props.stack} run={props.run ?? null} />
+      ) : null;
+    }
+    const node = graph.nodes.find((n) => n.id === infoId);
+    if (!node) return null;
+    return (
+      <LayerInfo
+        key={`${props.docId}/${props.block}/${infoId}`}
+        docId={props.docId}
+        block={props.block}
+        node={node}
+        info={inference?.nodes[infoId]}
+        spec={specs[node.op]}
+        stack={props.stack}
+      />
+    );
+  })();
+
   // Keep the canvas selection in step with the app's.
   useEffect(() => {
     setNodes((ns) => ns.map((n) => (n.selected === (n.id === selected) ? n : { ...n, selected: n.id === selected })));
@@ -213,13 +248,25 @@ export function Canvas(props: CanvasProps) {
       isValidConnection={isValidConnection}
       // The app owns the selection: React Flow's own selection callback lags behind the
       // nodes we pass in, and echoing it back ping-pongs between old and new selections.
-      onNodeClick={(_, n) => props.onSelect(n.id)}
-      onNodeDragStart={(_, n) => props.onSelect(n.id)}
-      onPaneClick={() => props.onSelect(null)}
+      onNodeClick={(_, n) => {
+        props.onSelect(n.id);
+        if (Date.now() - dragEnded.current < 250) return; // the click that ends a drag
+        setInfoId((cur) => (cur === n.id ? null : n.id));
+      }}
+      onNodeDragStart={(_, n) => {
+        setInfoId(null);
+        props.onSelect(n.id);
+      }}
+      onPaneClick={() => {
+        setInfoId(null);
+        props.onSelect(null);
+      }}
       onNodeDoubleClick={(_, n) => {
+        setInfoId(null);
         if (n.type === "layer" && n.data.node.op === "Block") props.onOpenBlock(String(n.data.node.params.block));
       }}
       onNodeDragStop={() => {
+        dragEnded.current = Date.now();
         const all = rf.getNodes().filter((n) => !isStage(n.id));
         props.onLayout(Object.fromEntries(all.map((n) => [n.id, [Math.round(n.position.x), Math.round(n.position.y)]])));
       }}
@@ -256,6 +303,11 @@ export function Canvas(props: CanvasProps) {
         }
         maskColor="rgba(241,245,249,0.7)"
       />
+      {infoId && infoContent && (
+        <InfoOverlay id={infoId} container={wrap.current} onClose={closeInfo}>
+          {infoContent}
+        </InfoOverlay>
+      )}
     </ReactFlow>
     </div>
   );

@@ -406,6 +406,45 @@ def _add_lab_tools(ws: Workspace, tool) -> None:
         return text
 
     @tool
+    async def attention(prompt: str, node: str | None = None, block: str | None = None,
+                        graph: str | None = None) -> str:
+        """Look inside: run prompt through a language model and report where
+        each attention head looks. Needs explicit attention (attention probabilities
+        from a Softmax over [batch, heads, query, key]); node/block default to the
+        first such Softmax (attn_weights in the Attention block of the templates).
+        For every layer and head: its habit (e.g. 'mostly looks at the previous
+        token') and the tokens the last token attends to most."""
+        from .lab import find_attention
+
+        def run() -> str:
+            nonlocal node, block
+            if node is None:
+                doc = ws.get(graph)
+                if not doc.editable:
+                    raise ToolError(f"{doc.id!r} is a read-only structure view")
+                found = find_attention(doc.graph, doc.inference)
+                if not found:
+                    raise ToolError("no attention probabilities to show: this graph has no Softmax over "
+                                    "[batch, heads, query, key] (fused SelfAttention keeps them inside)")
+                block, node = found[0]
+            r = lab.attention(graph, node, block, prompt)
+            toks = [t["text"] for t in r["tokens"]]
+            state = "trained" if r["trained"] else "UNTRAINED (random weights)"
+            lines = [f"attention at {block + '/' if block else ''}{node}, {state}, {len(toks)} tokens: "
+                     + " ".join(repr(t) for t in toks)]
+            if r["note"]:
+                lines.append(r["note"])
+            for c in r["calls"]:
+                for h, (grid, pattern) in enumerate(zip(c["heads"], c["patterns"]), 1):
+                    row = grid[-1]
+                    top = sorted(range(len(row)), key=lambda j: -row[j])[:3]
+                    last = ", ".join(f"{toks[j]!r}@{j} {_pct(row[j])}" for j in top)
+                    lines.append(f"{c['label']} head {h}: {pattern}; last token looks at {last}")
+            return "\n".join(lines)
+
+        return await anyio.to_thread.run_sync(run)
+
+    @tool
     async def generate(prompt: str = "", max_new_tokens: int = 100, temperature: float = 0.8,
                        top_k: int | None = None, top_p: float | None = None, seed: int | None = None,
                        graph: str | None = None) -> str:

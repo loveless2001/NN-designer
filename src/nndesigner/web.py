@@ -137,6 +137,15 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
     # ----- the language-model stack: tokenizer, training, generation ------
     lab = get_lab(ws)
 
+    @route("/api/graphs/{doc_id}/explain", "POST")
+    def explain(params, body):
+        return service.explain_node(ws.get(params["doc_id"]), str(body["node"]), body.get("block") or None)
+
+    @route("/api/graphs/{doc_id}/attention", "POST")
+    def attention(params, body):
+        return lab.attention(params["doc_id"], str(body["node"]), body.get("block") or None,
+                             str(body.get("prompt") or ""), int(body.get("max_tokens") or 48))
+
     @route("/api/graphs/{doc_id}/stack")
     def stack(params, body):
         return lab.stack(params["doc_id"])

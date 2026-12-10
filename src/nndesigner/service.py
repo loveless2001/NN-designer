@@ -71,6 +71,97 @@ def export_code(ws: Workspace, doc: Document, save: bool = False) -> tuple[str, 
     return code, path
 
 
+# ----- one layer, explained -----------------------------------------------
+
+def graph_at(doc: Document, block: str | None) -> tuple:
+    """The graph and inference of the root, or of a block as its first caller sees it."""
+    from .summary import _block_calls
+
+    if not doc.editable:
+        raise EditError(f"{doc.id!r} is a read-only structure view")
+    if not block:
+        return doc.graph, doc.inference
+    calls: dict = {}
+    _block_calls(doc.inference, doc.graph, doc.graph, calls)
+    if block not in doc.graph.blocks or block not in calls:
+        raise EditError(f"no block {block!r} in use in {doc.id!r}")
+    return doc.graph.blocks[block], calls[block]["inner"]
+
+
+def explain_node(doc: Document, node_id: str, block: str | None = None) -> dict:
+    """What a layer is in PyTorch: the lines the exported code gives it, the
+    source of a custom helper layer, and each weight tensor it owns."""
+    import inspect
+    import textwrap
+
+    import torch
+
+    from . import helpers
+    from .codegen import _camel
+    from .compile import make_module
+
+    graph, inf = graph_at(doc, block)
+    if node_id not in graph.nodes or node_id not in inf.nodes:
+        raise EditError(f"no layer {node_id!r}")
+    node, info = graph.nodes[node_id], inf.nodes[node_id]
+    spec = OPS[node.op]
+    args = graph.inputs_of(node_id)
+    shape_in = ", ".join(str(s) for s in info.inputs)
+    shape_out = str(info.out) if info.out else "?"
+    flow = f"{shape_in} -> {shape_out}" if shape_in else shape_out
+
+    init: list[str] = []
+    fwd: list[str] = []
+    helper = None
+    weights: list[dict] = []
+    if info.error:
+        fwd.append(f"# does not run yet: {info.error}")
+    elif spec.kind == "input":
+        fwd += [f"# {node_id} arrives as {shape_out}", f"def forward(self, {node_id}):"]
+    elif spec.kind == "identity":
+        fwd += [f"# the model's output: {shape_out}", f"return {args[0]}"]
+    elif spec.kind == "module":
+        init.append(f"self.{node_id} = {_call(info.module)}")
+        fwd += [f"# {flow}", f"{node_id} = self.{node_id}({', '.join(args)})"]
+        cls = helpers.HELPER_CLASSES.get(info.module.cls)
+        if cls is not None:
+            src = textwrap.dedent(inspect.getsource(cls.forward)).strip().splitlines()
+            helper = {"name": cls.__name__, "doc": inspect.getdoc(cls) or "", "source": "\n".join(src[:40])}
+        with torch.device("meta"):  # shapes only: no memory, even for a huge layer
+            module = make_module(info.module)
+        for name, t in module.named_parameters():
+            weights.append({"name": name, "shape": list(t.shape), "count": t.numel()})
+        if info.tied_to:
+            init += ["# weight tying: one tensor for both layers", f"self.{node_id}.weight = self.{info.tied_to}.weight"]
+    elif spec.kind == "block":
+        cls_name, repeat = _camel(info.params["block"]), info.params["repeat"]
+        if repeat == 1:
+            init.append(f"self.{node_id} = {cls_name}()")
+            fwd += [f"# {flow}", f"{node_id} = self.{node_id}({', '.join(args)})"]
+        else:
+            init += [f"# {repeat} copies, each with its own weights",
+                     f"self.{node_id} = nn.ModuleList([{cls_name}() for _ in range({repeat})])"]
+            fwd += [f"{node_id} = {args[0]}", f"for block in self.{node_id}:",
+                    f"    # {flow}", f"    {node_id} = block({node_id})"]
+    elif spec.kind in ("add", "mul"):
+        fwd += [f"# {flow}", f"{node_id} = {(' + ' if spec.kind == 'add' else ' * ').join(args)}"]
+    elif spec.kind == "cat":
+        fwd += [f"# {flow}", f"{node_id} = torch.cat([{', '.join(args)}], dim={info.params['dim']})"]
+
+    code = []
+    if init:
+        code += ["# in __init__", *init, ""]
+    if fwd:
+        code += ["# in forward" if spec.kind not in ("input", "identity") else "# forward", *fwd]
+    return {
+        "node": node_id, "op": node.op, "block": block, "code": "\n".join(code).strip(),
+        "helper": helper, "weights": weights, "params": info.n_params, "tied_to": info.tied_to,
+        "inputs": [str(s) for s in info.inputs], "out": shape_out if info.out else None, "error": info.error,
+        "repeat": info.params.get("repeat") if spec.kind == "block" else None,
+        "block_params": info.inner.total_params if spec.kind == "block" and info.inner else None,
+    }
+
+
 # ----- JSON views for the canvas ----------------------------------------
 
 def _node_json(info: NodeInfo) -> dict:

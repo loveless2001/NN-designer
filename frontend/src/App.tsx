@@ -591,6 +591,10 @@ export default function App() {
                 flash={flash}
                 viewKey={viewKey}
                 stages={stages}
+                docId={doc.id}
+                block={block}
+                stack={stack}
+                run={run}
                 onSelect={setSelected}
                 onConnect={(src, dst, replace) => edit({ action: "connect", src, dst, replace })}
                 onDelete={(targets) => edit({ action: "remove", targets })}

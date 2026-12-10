@@ -681,6 +681,77 @@ class Lab:
             "weights": _weights_summary(meta),
         }
 
+    # ----- looking inside: attention for a prompt ---------------------------
+    def attention(self, doc_id: str | None, node: str, block: str | None = None, prompt: str = "",
+                  max_tokens: int = 48) -> dict:
+        """Run ``prompt`` through the model and return the attention
+        probabilities that the Softmax ``node`` produces: for every call of
+        its block (each layer) and every head, a [query, key] grid."""
+        import torch
+
+        from . import service
+        from .compile import GraphModule
+
+        doc = self.ws.get(doc_id)
+        tok, lm = self.tokenizer(doc)
+        try:
+            graph, inf = service.graph_at(doc, block)
+        except EditError as e:
+            raise LabError(str(e)) from None
+        if node not in graph.nodes or node not in inf.nodes:
+            raise LabError(f"no layer {node!r}" + (f" in block {block!r}" if block else ""))
+        op, out = graph.nodes[node].op, inf.nodes[node].out
+        if op == "SelfAttention":
+            raise LabError("this attention is one fused layer, so its weights stay inside it; rebuild the model "
+                           "with attention='explicit' (resize_model) to see them")
+        if op != "Softmax" or out is None or out.rank != 4 or out.shape[2] != out.shape[3]:
+            raise LabError("the heatmap shows attention probabilities: pick a Softmax whose output is "
+                           "[batch, heads, query, key], such as attn_weights in the Attention block")
+        if not 2 <= max_tokens <= 128:
+            raise LabError("max_tokens must be between 2 and 128")
+        ids = tok.encode(prompt) if prompt else []
+        if len(ids) < 2:
+            raise LabError("give a prompt of at least two tokens")
+        limit = min(max_tokens, lm.max_len or max_tokens)
+        cut = len(ids) - limit
+        ids = ids[:limit]
+        with self._lock:
+            model, meta, note = self._model_for(doc)
+
+        me = threading.get_ident()
+        calls: list[tuple[str, Any]] = []
+        hooks = []
+        for path, mod in model.named_modules():
+            if isinstance(mod, GraphModule) and mod._block == (block or None) and node in mod._modules:
+                def keep(_m, _a, o, path=path):
+                    if threading.get_ident() == me:  # not a generation running at the same time
+                        calls.append((path, o.detach()))
+                hooks.append(mod._modules[node].register_forward_hook(keep))
+        try:
+            with torch.no_grad():
+                model(torch.tensor([ids], dtype=torch.long))
+        finally:
+            for h in hooks:
+                h.remove()
+        if not calls:
+            raise LabError(f"{node!r} did not run for this input")
+
+        numbered = [p for p, _ in calls]
+        pieces = [tok.piece(i) for i in ids]
+        out_calls = []
+        causal = True
+        for i, (path, t) in enumerate(calls):
+            a = t[0].float()  # [heads, query, key]
+            causal = causal and bool((a.triu(1) == 0).all())
+            out_calls.append({"path": path, "label": _call_label(path, i, len(numbered)),
+                              "heads": (torch.round(a * 10000) / 10000).tolist(),
+                              "patterns": [_head_pattern(h, pieces) for h in a]})
+        if cut > 0:
+            note = (note + "; " if note else "") + f"showing the first {limit} tokens ({cut} more not shown)"
+        return {"node": node, "block": block, "tokens": [{"id": i, "text": p} for i, p in zip(ids, pieces)],
+                "calls": out_calls, "n_heads": len(out_calls[0]["heads"]), "causal": causal,
+                "trained": meta is not None, "note": note, "weights": _weights_summary(meta)}
+
     # ----- one view of the whole stack -------------------------------------
     def stack(self, doc_id: str | None) -> dict:
         """Everything around the graph: is it a language model, its tokenizer,
@@ -735,6 +806,69 @@ def _check_vocab(tok: Tokenizer, lm: LMInfo) -> None:
         raise LabError(f"the tokenizer has {tok.vocab_size:,} tokens but the model only has {lm.vocab:,} "
                        f"(its vocab_size); make the model's vocab_size at least {tok.vocab_size:,} "
                        "(fit_model=true does it for template-based models)")
+
+
+def _head_pattern(a, tokens: list[str]) -> str:
+    """One head's habit in words, from where each token's strongest attention
+    goes, plus how far back it looks on average."""
+    from collections import Counter
+
+    t = a.shape[0]
+    if t < 3:
+        return ""
+    rows = range(1, t)  # the first token can only look at itself
+    n = t - 1
+    best = [int(a[i, : i + 1].argmax()) for i in rows]
+    back = [i - b for b, i in zip(best, rows)]
+    dist = sum(float(sum(float(a[i, j]) * (i - j) for j in range(i + 1))) for i in rows) / n
+    focus = sum(float(a[i].max()) for i in rows) / n
+    offsets = Counter(back)
+    target, hits = Counter(tokens[b] for b in best).most_common(1)[0]
+    near = sum(d <= 2 for d in back)
+    if offsets[0] / n >= 0.5:
+        habit = f"mostly looks at itself ({offsets[0]} of {n} tokens)"
+    elif offsets[1] / n >= 0.5:
+        habit = f"mostly looks at the previous token ({offsets[1]} of {n} tokens)"
+    elif best.count(0) / n >= 0.5:
+        habit = f"mostly looks at the first token ({best.count(0)} of {n} tokens)"
+    elif hits / n >= 0.35 and hits >= 3:
+        habit = f"looks for {_shown(target)} ({hits} of {n} tokens look there most)"
+    elif near / n >= 0.7:
+        habit = f"looks at the last few tokens ({near} of {n} look 2 or fewer back)"
+    elif focus < 0.3:
+        habit = "spreads its attention over many tokens"
+    else:
+        habit = "looks at different places for different tokens"
+    return f"{habit}; on average {dist:.1f} tokens back"
+
+
+def _shown(piece: str) -> str:
+    """A token as text a reader can see: newline and space made visible."""
+    return "'" + (piece.replace("\n", "↵").replace(" ", "␣") or "∅") + "'"
+
+
+def find_attention(graph: Graph, inference: Inference) -> list[tuple[str | None, str]]:
+    """(block, node) of every Softmax that produces attention probabilities [B, H, T, T]."""
+    from .summary import _block_calls
+    found: list[tuple[str | None, str]] = []
+    calls: dict = {}
+    _block_calls(inference, graph, graph, calls)
+    for block, g, inf in [(None, graph, inference)] + [(b, graph.blocks[b], c["inner"]) for b, c in calls.items()]:
+        for nid, node in g.nodes.items():
+            out = inf.nodes[nid].out if nid in inf.nodes else None
+            if node.op == "Softmax" and out is not None and out.rank == 4 and out.shape[2] == out.shape[3]:
+                found.append((block, nid))
+    return found
+
+
+def _call_label(path: str, i: int, n: int) -> str:
+    """'layers.2.self_attn' -> 'Layer 3'; anything else by its position or path."""
+    nums = [int(p) for p in path.split(".") if p.isdigit()]
+    if len(nums) == 1:
+        return f"Layer {nums[0] + 1}"
+    if n == 1:
+        return "Model" if not path else path
+    return f"Call {i + 1}"
 
 
 def _weights_summary(meta: dict | None, fp: str | None = None) -> dict | None:

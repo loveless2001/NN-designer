@@ -655,6 +655,7 @@ function GeneratePanel({ doc, stack, onError }: Parameters<typeof StackPanel>[0]
   const [topK, setTopK] = useState("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<GenResult | null>(null);
+  const [used, setUsed] = useState<{ temperature: number; topK: number | null }>({ temperature: 0.8, topK: null });
   const [pick, setPick] = useState(0);
 
   const go = async () => {
@@ -667,6 +668,7 @@ function GeneratePanel({ doc, stack, onError }: Parameters<typeof StackPanel>[0]
         top_k: topK ? Number(topK) : null,
       });
       setResult(r);
+      setUsed({ temperature, topK: topK ? Number(topK) : null });
       setPick(0);
     } catch (e) {
       onError((e as Error).message);
@@ -741,20 +743,33 @@ function GeneratePanel({ doc, stack, onError }: Parameters<typeof StackPanel>[0]
             </div>
           </div>
           <p className="muted small">The bar under each token is how likely it was. Click a token to see the choice.</p>
-          {chosen && <SoftmaxBars step={pick + 1} token={chosen} temperature={temperature} />}
+          {chosen && <SoftmaxBars step={pick + 1} token={chosen} temperature={used.temperature} topK={used.topK} />}
         </>
       )}
     </div>
   );
 }
 
-function SoftmaxBars({ step, token, temperature }: { step: number; token: GenToken; temperature: number }) {
+function SoftmaxBars({
+  step,
+  token,
+  temperature,
+  topK,
+}: {
+  step: number;
+  token: GenToken;
+  temperature: number;
+  topK: number | null;
+}) {
   const max = Math.max(...token.top.map((t) => t.prob), token.prob);
   const rows = token.top.some((t) => t.id === token.id) ? token.top : [...token.top, token];
   return (
     <section className="softmax">
       <h4>
-        Token {step}: softmax{temperature !== 1 ? ` at temperature ${temperature.toFixed(1)}` : ""}
+        Token {step}:{" "}
+        {temperature === 0
+          ? "softmax, likeliest token taken"
+          : `softmax${temperature !== 1 ? ` at temperature ${temperature.toFixed(1)}` : ""}${topK ? `, top ${topK}` : ""}`}
       </h4>
       {rows.map((t) => (
         <div key={t.id} className={`sm-row ${t.id === token.id ? "picked" : ""}`}>

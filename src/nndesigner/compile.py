@@ -48,6 +48,7 @@ class GraphModule(nn.Module):
             raise CompileError("fix these problems first: " + "; ".join(inference.errors[:5]))
         if not inference.outputs:
             raise CompileError("the graph has no output")
+        self._block: str | None = None  # which block this module is (None: the whole model)
         self._inputs = input_ids(graph, in_block=graph is not root)
         self._outputs = list(inference.outputs)
         self._steps: list[tuple] = []
@@ -62,10 +63,10 @@ class GraphModule(nn.Module):
             elif kind == "block":
                 bdef = root.blocks[info.params["block"]]
                 repeat = info.params["repeat"]
-                if repeat == 1:
-                    self.add_module(nid, GraphModule(bdef, info.inner, root))
-                else:
-                    self.add_module(nid, nn.ModuleList(GraphModule(bdef, info.inner, root) for _ in range(repeat)))
+                copies = [GraphModule(bdef, info.inner, root) for _ in range(repeat)]
+                for c in copies:
+                    c._block = info.params["block"]
+                self.add_module(nid, copies[0] if repeat == 1 else nn.ModuleList(copies))
             self._steps.append((nid, kind, graph.inputs_of(nid), info.params, repeat))
         for nid, *_ in self._steps:
             tie = inference.nodes[nid].tied_to
