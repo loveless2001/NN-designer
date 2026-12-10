@@ -40,6 +40,7 @@ from .tokenizer import KINDS, Tokenizer, TokenizerError, fit, from_config, is_fi
 
 TRAIN_LIMIT = 100_000_000  # parameters; bigger models need resize_model before training here
 GENERATE_LIMIT = 300_000_000
+MAX_PASSES = 64  # most passes a looped block may run when generating
 WEIGHTS_FORMAT = "nndesigner-weights"
 WEIGHTS_SUFFIX = ".safetensors"
 MAX_HISTORY_POINTS = 1000
@@ -758,10 +759,13 @@ class Lab:
 
     def generate(self, doc_id: str | None, prompt: str = "", max_new_tokens: int = 100, temperature: float = 0.8,
                  top_k: int | None = None, top_p: float | None = None, seed: int | None = None,
-                 top_n: int = 5) -> dict:
+                 top_n: int = 5, passes: dict[str, int] | None = None) -> dict:
         """Continue ``prompt`` one token at a time. For every new token, also
-        report the softmax distribution it was sampled from (top ``top_n``)."""
+        report the softmax distribution it was sampled from (top ``top_n``).
+        ``passes`` runs looped blocks more or fewer times than they trained with."""
         import torch
+
+        from .compile import loop_passes
         if not 1 <= max_new_tokens <= 2000:
             raise LabError("max_new_tokens must be between 1 and 2000")
         if not 0 <= temperature <= 5:
@@ -775,6 +779,7 @@ class Lab:
             if not doc.editable:
                 raise LabError(f"{doc.id!r} is a read-only structure view")
             tok, lm = self.tokenizer(doc)
+            loops, passes = _passes_for(doc, passes)
             model, meta, note = self._model_for(doc, tok.checkpoint_config())
         ids = tok.encode(prompt) if prompt else []
         if not ids:
@@ -787,8 +792,9 @@ class Lab:
             block = min(block, lm.max_len)
         gen = torch.Generator().manual_seed(seed if seed is not None else int(time.time() * 1000) % 2**31)
         steps: list[dict] = []
-        out = _sample(model, ids, max_new_tokens, block, "cpu", temperature, top_k, top_p, gen, tok.vocab_size,
-                      record=steps, top_n=top_n, deadline=time.time() + 30)
+        with loop_passes(passes):
+            out = _sample(model, ids, max_new_tokens, block, "cpu", temperature, top_k, top_p, gen, tok.vocab_size,
+                          record=steps, top_n=top_n, deadline=time.time() + 30)
         for s in steps:
             s["text"] = tok.piece(s["id"])
             for t in s["top"]:
@@ -796,12 +802,12 @@ class Lab:
         return {
             "prompt": tokens_view(tok, prompt) if prompt else [], "tokens": steps, "text": tok.decode(out),
             "trained": meta is not None, "note": note, "tokenizer": tok.describe(), "block_size": block,
-            "weights": _weights_summary(meta),
+            "weights": _weights_summary(meta), "passes": {lp["id"]: passes.get(lp["id"], lp["passes"]) for lp in loops},
         }
 
     # ----- looking inside: attention for a prompt ---------------------------
     def attention(self, doc_id: str | None, node: str | None = None, block: str | None = None, prompt: str = "",
-                  max_tokens: int = 48) -> dict:
+                  max_tokens: int = 48, passes: dict[str, int] | None = None) -> dict:
         """Run ``prompt`` through the model and return the attention
         probabilities that the Softmax ``node`` produces: for every call of
         its block (each layer) and every head, a [query, key] grid. Without
@@ -809,7 +815,7 @@ class Lab:
         import torch
 
         from . import service
-        from .compile import GraphModule
+        from .compile import GraphModule, loop_passes
 
         doc = self.ws.get(doc_id)
         if node is None:
@@ -842,6 +848,7 @@ class Lab:
         limit = min(max_tokens, lm.max_len or max_tokens)
         cut = len(ids) - limit
         ids = ids[:limit]
+        loops, passes = _passes_for(doc, passes)
         with self.ws.lock:
             model, meta, note = self._model_for(doc, tok.checkpoint_config())
 
@@ -855,7 +862,7 @@ class Lab:
                         calls.append((path, o.detach()))
                 hooks.append(mod._modules[node].register_forward_hook(keep))
         try:
-            with torch.no_grad():
+            with torch.no_grad(), loop_passes(passes):
                 model(torch.tensor([ids], dtype=torch.long))
         finally:
             for h in hooks:
@@ -863,19 +870,20 @@ class Lab:
         if not calls:
             raise LabError(f"{node!r} did not run for this input")
 
-        numbered = [p for p, _ in calls]
+        labels = _call_labels([p for p, _ in calls])
         pieces = [tok.piece(i) for i in ids]
         out_calls = []
         causal = True
-        for i, (path, t) in enumerate(calls):
+        for (path, t), label in zip(calls, labels):
             a = t[0].float()  # [heads, query, key]
             causal = causal and bool((a.triu(1) == 0).all())
-            out_calls.append({"path": path, "label": _call_label(path, i, len(numbered)),
+            out_calls.append({"path": path, "label": label,
                               "heads": (torch.round(a * 10000) / 10000).tolist(),
                               "patterns": [_head_pattern(h, pieces) for h in a]})
         if cut > 0:
             note = (note + "; " if note else "") + f"showing the first {limit} tokens ({cut} more not shown)"
         return {"node": node, "block": block, "tokens": [{"id": i, "text": p} for i, p in zip(ids, pieces)],
+                "passes": {lp["id"]: passes.get(lp["id"], lp["passes"]) for lp in loops},
                 "calls": out_calls, "n_heads": len(out_calls[0]["heads"]), "causal": causal,
                 "trained": meta is not None, "note": note, "weights": _weights_summary(meta)}
 
@@ -916,6 +924,7 @@ class Lab:
         except LabError:
             out["training"] = training_config({}, None, lm)
         meta = self.weights_meta(doc.id)
+        out["loops"] = find_loops(doc.graph, doc.inference)
         out["weights"] = _weights_summary(meta, fingerprint(doc.graph), tokenizer,
                                           self._unusable(doc.id) if meta else None)
         run = self.run
@@ -977,6 +986,42 @@ def _shown(piece: str) -> str:
     return "'" + (piece.replace("\n", "↵").replace(" ", "␣") or "∅") + "'"
 
 
+def find_loops(graph: Graph, inference: Inference) -> list[dict]:
+    """Every looped (shared) block: ``id`` as loop_passes names it, the block it
+    runs, and the passes it trains with."""
+    from .summary import _block_calls
+    calls: dict = {}
+    _block_calls(inference, graph, graph, calls)
+    found = []
+    for where, g in [(None, graph)] + [(b, graph.blocks[b]) for b in calls]:
+        for nid, node in g.nodes.items():
+            if node.op == "Block" and node.params.get("shared"):
+                found.append({"id": nid if where is None else f"{where}/{nid}", "block": node.params.get("block"),
+                              "passes": int(node.params.get("repeat", 1))})
+    return found
+
+
+def _passes_for(doc: Document, passes: dict | None) -> tuple[list[dict], dict[str, int]]:
+    """The graph's loops, and a checked ``passes`` override for them."""
+    if not doc.editable:
+        raise LabError(f"{doc.id!r} is a read-only structure view")
+    loops = find_loops(doc.graph, doc.inference)
+    if not passes:
+        return loops, {}
+    if not isinstance(passes, dict):
+        raise LabError("passes must map looped blocks to a number of passes, e.g. {\"core\": 8}")
+    known = {lp["id"] for lp in loops}
+    out = {}
+    for key, n in passes.items():
+        if key not in known:
+            raise LabError(f"no looped block {key!r}; looped blocks: {', '.join(sorted(known)) or 'none'} "
+                           "(a looped block is a Block with shared on)")
+        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= MAX_PASSES:
+            raise LabError(f"passes for {key!r} must be a whole number from 1 to {MAX_PASSES}")
+        out[key] = n
+    return loops, out
+
+
 def find_attention(graph: Graph, inference: Inference) -> list[tuple[str | None, str]]:
     """(block, node) of every Softmax that produces attention probabilities [B, H, T, T]."""
     from .summary import _block_calls
@@ -991,14 +1036,29 @@ def find_attention(graph: Graph, inference: Inference) -> list[tuple[str | None,
     return found
 
 
-def _call_label(path: str, i: int, n: int) -> str:
-    """'layers.2.self_attn' -> 'Layer 3'; anything else by its position or path."""
-    nums = [int(p) for p in path.split(".") if p.isdigit()]
-    if len(nums) == 1:
-        return f"Layer {nums[0] + 1}"
-    if n == 1:
-        return "Model" if not path else path
-    return f"Call {i + 1}"
+def _call_labels(paths: list[str]) -> list[str]:
+    """A name for each call of a layer: 'Layer 3' in a plain stack of layers;
+    otherwise the top-level layer it runs in ('prelude', 'core layer 2'), with
+    ', pass 3' when a loop runs it again."""
+    from collections import Counter
+
+    def nums(path: str) -> list[int]:
+        return [int(p) for p in path.split(".") if p.isdigit()]
+
+    tops = {p.split(".")[0] for p in paths}
+    stack = len(tops) == 1 and all(len(nums(p)) == 1 for p in paths)
+    count, seen, out = Counter(paths), Counter(), []
+    for path in paths:
+        seen[path] += 1
+        if stack:
+            label = f"Layer {nums(path)[0] + 1}"
+        elif not path:
+            label = "Model"
+        else:
+            n = nums(path)
+            label = path.split(".")[0] + (f" layer {'.'.join(str(i + 1) for i in n)}" if n else "")
+        out.append(f"{label}, pass {seen[path]}" if count[path] > 1 else label)
+    return out
 
 
 def _weights_summary(meta: dict | None, fp: str | None = None, tokenizer: dict | None = None,

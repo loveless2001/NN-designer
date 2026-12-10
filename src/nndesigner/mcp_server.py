@@ -32,6 +32,11 @@ Sizes that follow from the input (in_features, in_channels...) are inferred:
 only set real design choices. Every edit returns the new shapes and any errors.
 Repeated structure lives in blocks: create_block, add layers with block=<name>,
 then add a layer of type 'Block' with params {"block": <name>, "repeat": n}.
+Repeat stacks n copies with their own weights; add "shared": true to loop one
+set of weights n times instead (looped / recurrent-depth models). A repeated
+block carries its first input from pass to pass and feeds any other inputs in
+again on every pass (input injection). generate and attention take passes,
+e.g. {"core": 8}, to run a loop more or fewer times than it trained with.
 Imported large models can be shrunk with resize_model before test_forward.
 Graphs save themselves in the workspace after every change. To keep a design
 next to code, save_graph writes its file to an absolute path; open_graph reads
@@ -235,7 +240,8 @@ def create_server(ws: Workspace) -> MCPServer:
         """Define a reusable block (a sub-graph, like an nn.Module). It starts
         with Input layers named x (or x0, x1...); add layers into it with
         add_layer(..., block=name), then call it with add_layer('Block',
-        {'block': name, 'repeat': n}, inputs=[...])."""
+        {'block': name, 'repeat': n}, inputs=[...]); add 'shared': True to
+        loop one set of weights n times instead of stacking n copies."""
         ids = ws.create_block(name, inputs)
         return after_edit(f"created block {name} with input layer(s) {', '.join(ids)}")
 
@@ -407,15 +413,16 @@ def _add_lab_tools(ws: Workspace, tool) -> None:
 
     @tool
     async def attention(prompt: str, node: str | None = None, block: str | None = None,
-                        graph: str | None = None) -> str:
+                        passes: dict[str, int] | None = None, graph: str | None = None) -> str:
         """Look inside: run prompt through a language model and report where
         each attention head looks. Needs explicit attention (attention probabilities
         from a Softmax over [batch, heads, query, key]); node/block default to the
         first such Softmax (attn_weights in the Attention block of the templates).
-        For every layer and head: its habit (e.g. 'mostly looks at the previous
+        For every layer and head (and every pass of a looped block; passes
+        changes how many): its habit (e.g. 'mostly looks at the previous
         token') and the tokens the last token attends to most."""
         def run() -> str:
-            r = lab.attention(graph, node, block, prompt)
+            r = lab.attention(graph, node, block, prompt, passes=passes)
             node_, block_ = r["node"], r["block"]
             toks = [t["text"] for t in r["tokens"]]
             state = "trained" if r["trained"] else "UNTRAINED (random weights)"
@@ -436,18 +443,23 @@ def _add_lab_tools(ws: Workspace, tool) -> None:
     @tool
     async def generate(prompt: str = "", max_new_tokens: int = 100, temperature: float = 0.8,
                        top_k: int | None = None, top_p: float | None = None, seed: int | None = None,
-                       graph: str | None = None) -> str:
+                       passes: dict[str, int] | None = None, graph: str | None = None) -> str:
         """Generate text with a language-model graph: tokenize the prompt, run
         the model, softmax the last position's logits, sample a token, append,
         repeat. temperature 0 always picks the likeliest token; top_k / top_p
-        restrict sampling to the likeliest tokens. Reports each new token with
-        the probability it had and its strongest alternatives."""
+        restrict sampling to the likeliest tokens. passes runs looped blocks
+        (Block with shared on) more or fewer times than they trained with, e.g.
+        {"core": 8}: more passes give a looped model more compute per token.
+        Reports each new token with the probability it had and its strongest
+        alternatives."""
         r = await anyio.to_thread.run_sync(lambda: lab.generate(
-            graph, prompt, max_new_tokens, temperature, top_k, top_p, seed))
+            graph, prompt, max_new_tokens, temperature, top_k, top_p, seed, passes=passes))
         w = r["weights"]
         state = (f"trained {w['steps']:,} steps on {w['dataset']}, validation loss {w['val_loss']}" if w
                  else "UNTRAINED: random weights, so the text is noise; train it first")
         lines = [f"{state}; tokenizer {r['tokenizer']}"]
+        if r["passes"]:
+            lines.append("loops: " + ", ".join(f"{k} {n} passes" for k, n in r["passes"].items()))
         if r["note"]:
             lines.append(r["note"])
         lines.append(f"{prompt!r} -> {r['text']!r}")

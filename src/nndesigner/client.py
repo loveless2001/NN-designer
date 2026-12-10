@@ -256,21 +256,23 @@ class RemoteGraph:
 
     def generate(self, prompt: str = "", max_new_tokens: int = 100, *, temperature: float = 0.8,
                  top_k: int | None = None, top_p: float | None = None, seed: int | None = None,
-                 details: bool = False) -> str | dict:
-        """Continue ``prompt``; returns the new text. ``details`` returns every
-        step's token, its probability and the alternatives it beat."""
+                 passes: dict[str, int] | None = None, details: bool = False) -> str | dict:
+        """Continue ``prompt``; returns the new text. ``passes`` runs looped
+        blocks more or fewer times, e.g. ``{"core": 8}``. ``details`` returns
+        every step's token, its probability and the alternatives it beat."""
         r = self.app._post(self._path("/generate"), {"prompt": prompt, "max_new_tokens": max_new_tokens,
                                                       "temperature": temperature, "top_k": top_k, "top_p": top_p,
-                                                      "seed": seed})
+                                                      "seed": seed, "passes": passes})
         return r if details else r["text"]
 
     def attention(self, prompt: str, node: str | None = None, block: str | None = None,
-                  max_tokens: int = 48) -> dict:
-        """Where each token looks. Adds ``weights``, a tensor [layers, heads,
-        query, key], and ``pieces``, the tokens as text, to the app's answer."""
+                  max_tokens: int = 48, passes: dict[str, int] | None = None) -> dict:
+        """Where each token looks. Adds ``weights``, a tensor [calls, heads,
+        query, key] (one call per layer, and per pass of a loop), and
+        ``pieces``, the tokens as text, to the app's answer."""
         import torch
         r = self.app._post(self._path("/attention"), {"prompt": prompt, "node": node, "block": block,
-                                                       "max_tokens": max_tokens})
+                                                       "max_tokens": max_tokens, "passes": passes})
         r["weights"] = torch.tensor([c["heads"] for c in r["calls"]])
         r["pieces"] = [t["text"] for t in r["tokens"]]
         return r

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import functools
 import operator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 import torch.nn as nn
@@ -39,6 +41,21 @@ def live_order(graph: Graph, inference: Inference) -> list[str]:
     return [n for n in inference.order if n in live or graph.nodes[n].op == "Input"]
 
 
+_PASSES: ContextVar[dict[str, int]] = ContextVar("nndesigner_passes", default={})
+
+
+@contextmanager
+def loop_passes(passes: dict[str, int] | None):
+    """Run looped (shared) blocks this many times instead of their ``repeat``,
+    e.g. ``{"core": 8}``. A loop inside a block is named "Block/node". Applies to
+    models run in this thread inside the ``with``."""
+    token = _PASSES.set(dict(passes or {}))
+    try:
+        yield
+    finally:
+        _PASSES.reset(token)
+
+
 class GraphModule(nn.Module):
     def __init__(self, graph: Graph, inference: Inference | None = None, root: Graph | None = None):
         super().__init__()
@@ -63,15 +80,20 @@ class GraphModule(nn.Module):
             elif kind == "block":
                 bdef = root.blocks[info.params["block"]]
                 repeat = info.params["repeat"]
-                copies = [GraphModule(bdef, info.inner, root) for _ in range(repeat)]
+                shared = info.params["shared"]
+                copies = [GraphModule(bdef, info.inner, root) for _ in range(1 if shared else repeat)]
                 for c in copies:
                     c._block = info.params["block"]
-                self.add_module(nid, copies[0] if repeat == 1 else nn.ModuleList(copies))
+                self.add_module(nid, copies[0] if len(copies) == 1 else nn.ModuleList(copies))
             self._steps.append((nid, kind, graph.inputs_of(nid), info.params, repeat))
         for nid, *_ in self._steps:
             tie = inference.nodes[nid].tied_to
             if tie:
                 getattr(self, nid).weight = getattr(self, tie).weight
+
+    def loop_name(self, nid: str) -> str:
+        """How loop_passes names this loop: its node id, or "Block/node" inside a block."""
+        return nid if self._block is None else f"{self._block}/{nid}"
 
     def forward(self, *args):
         if len(args) != len(self._inputs):
@@ -83,12 +105,17 @@ class GraphModule(nn.Module):
                 env[nid] = getattr(self, nid)(*ins)
             elif kind == "block":
                 mod = getattr(self, nid)
-                if repeat == 1:
+                if params["shared"]:  # a loop: the same weights, pass after pass
+                    h = ins[0]
+                    for _ in range(_PASSES.get().get(self.loop_name(nid), repeat)):
+                        h = mod(h, *ins[1:])
+                    env[nid] = h
+                elif repeat == 1:
                     env[nid] = mod(*ins)
                 else:
                     h = ins[0]
-                    for blk in mod:
-                        h = blk(h)
+                    for blk in mod:  # copies in sequence; inputs after the first are fed to each
+                        h = blk(h, *ins[1:])
                     env[nid] = h
             elif kind == "add":
                 env[nid] = functools.reduce(operator.add, ins)

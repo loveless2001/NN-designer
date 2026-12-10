@@ -153,7 +153,8 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
     @route("/api/graphs/{doc_id}/attention", "POST")
     def attention(params, body):
         return lab.attention(params["doc_id"], body.get("node") or None, body.get("block") or None,
-                             str(body.get("prompt") or ""), int(body.get("max_tokens") or 48))
+                             str(body.get("prompt") or ""), int(body.get("max_tokens") or 48),
+                             passes=body.get("passes") or None)
 
     @route("/api/graphs/{doc_id}/stack")
     def stack(params, body):
@@ -194,7 +195,7 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
         temperature = opt("temperature", float)
         return lab.generate(params["doc_id"], str(body.get("prompt", "")), opt("max_new_tokens", int) or 100,
                             0.8 if temperature is None else temperature,
-                            opt("top_k", int), opt("top_p", float), opt("seed", int))
+                            opt("top_k", int), opt("top_p", float), opt("seed", int), passes=body.get("passes") or None)
 
     @route("/api/graphs/{doc_id}/weights/forget", "POST")
     def forget(params, body):

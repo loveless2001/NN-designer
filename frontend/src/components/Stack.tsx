@@ -15,6 +15,7 @@ import type {
 } from "../types";
 import type { Stage } from "./StageNode";
 import { Modal } from "./Panels";
+import { changedPasses, LoopPasses, type Passes } from "./LoopPasses";
 
 /** Saved weights that this model will actually start from. */
 export function usableWeights(w: WeightsInfo | null | undefined): w is WeightsInfo {
@@ -674,6 +675,7 @@ function GeneratePanel({ doc, stack, onError }: Parameters<typeof StackPanel>[0]
   const [n, setN] = useState("60");
   const [temperature, setTemperature] = useState(0.8);
   const [topK, setTopK] = useState("");
+  const [passes, setPasses] = useState<Passes>({});
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<GenResult | null>(null);
   const [used, setUsed] = useState<{ temperature: number; topK: number | null }>({ temperature: 0.8, topK: null });
@@ -687,6 +689,7 @@ function GeneratePanel({ doc, stack, onError }: Parameters<typeof StackPanel>[0]
         max_new_tokens: Number(n) || 60,
         temperature,
         top_k: topK ? Number(topK) : null,
+        passes: changedPasses(stack.loops, passes),
       });
       setResult(r);
       setUsed({ temperature, topK: topK ? Number(topK) : null });
@@ -743,6 +746,7 @@ function GeneratePanel({ doc, stack, onError }: Parameters<typeof StackPanel>[0]
         <input value={topK} placeholder="off" inputMode="numeric" onChange={(e) => setTopK(e.target.value)} />
         <span className="field-doc">only sample among the k likeliest tokens</span>
       </label>
+      <LoopPasses loops={stack.loops} value={passes} onChange={setPasses} />
       <button className="btn primary wide" disabled={busy} onClick={go}>
         {busy ? "Generating…" : "Generate"}
       </button>

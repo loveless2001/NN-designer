@@ -4,6 +4,7 @@ import { api } from "../api";
 import { tokenText } from "../format";
 import type { StackInfo } from "../types";
 import { Modal } from "./Panels";
+import { changedPasses, LoopPasses, type Passes } from "./LoopPasses";
 
 export type AttentionResult = {
   node: string;
@@ -14,6 +15,7 @@ export type AttentionResult = {
   causal: boolean;
   trained: boolean;
   note: string;
+  passes: Record<string, number>;
 };
 
 // One hue, light -> dark (the reference palette's blue ramp); near-zero recedes toward the surface.
@@ -53,7 +55,15 @@ function useWidth<T extends HTMLElement>(fallback: number) {
   return [ref, width] as const;
 }
 
-export function useAttention(docId: string, block: string | null, node: string, prompt: string, version: string) {
+export function useAttention(
+  docId: string,
+  block: string | null,
+  node: string,
+  prompt: string,
+  version: string,
+  passes: Passes | null = null,
+) {
+  const passKey = JSON.stringify(passes);
   const [data, setData] = useState<AttentionResult | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -61,7 +71,7 @@ export function useAttention(docId: string, block: string | null, node: string, 
     let live = true;
     setBusy(true);
     const t = setTimeout(() => {
-      api<AttentionResult>(`/api/graphs/${docId}/attention`, { node, block, prompt })
+      api<AttentionResult>(`/api/graphs/${docId}/attention`, { node, block, prompt, passes: JSON.parse(passKey) })
         .then((r) => live && (setData(r), setError("")))
         .catch((e) => live && setError((e as Error).message))
         .finally(() => live && setBusy(false));
@@ -70,7 +80,7 @@ export function useAttention(docId: string, block: string | null, node: string, 
       live = false;
       clearTimeout(t);
     };
-  }, [docId, block, node, prompt, version]);
+  }, [docId, block, node, prompt, version, passKey]);
   return { data, error, busy };
 }
 
@@ -195,17 +205,34 @@ export function HeatLegend({ causal }: { causal: boolean }) {
   );
 }
 
-function Chips({ n, value, onChange, prefix }: { n: number; value: number; onChange: (v: number) => void; prefix: string }) {
+function Chips({
+  n,
+  value,
+  onChange,
+  prefix,
+  titles,
+}: {
+  n: number;
+  value: number;
+  onChange: (v: number) => void;
+  prefix: string;
+  titles?: string[];
+}) {
   return (
     <div className="hm-chips" role="group" aria-label={prefix}>
       <span>{prefix}</span>
       {Array.from({ length: n }, (_, i) => (
-        <button key={i} className={i === value ? "on" : ""} onClick={() => onChange(i)}>
+        <button key={i} className={i === value ? "on" : ""} title={titles?.[i]} onClick={() => onChange(i)}>
           {i + 1}
         </button>
       ))}
     </div>
   );
+}
+
+/** "Layer", or "Run" when a loop runs some layers more than once. */
+function callPrefix(data: AttentionResult): string {
+  return data.calls.some((c) => c.label.includes(", pass ")) ? "Run" : "Layer";
 }
 
 /** Compact view for the info card: one layer and head at a time, and a way to see all heads. */
@@ -223,7 +250,8 @@ export function AttentionPreview({
   version: string;
 }) {
   const [prompt, setPrompt] = useState(() => defaultAttentionPrompt(stack));
-  const { data, error, busy } = useAttention(docId, block, node, prompt, version);
+  const [passes, setPasses] = useState<Passes>({});
+  const { data, error, busy } = useAttention(docId, block, node, prompt, version, changedPasses(stack?.loops, passes));
   const [layer, setLayer] = useState<number | null>(null);
   const [head, setHead] = useState(0);
   const [open, setOpen] = useState(false);
@@ -237,10 +265,19 @@ export function AttentionPreview({
     <section className="attn" ref={wrap}>
       <h5>Attention for a prompt</h5>
       <textarea className="attn-prompt" rows={2} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+      <LoopPasses loops={stack?.loops} value={passes} onChange={setPasses} />
       {error && <div className="callout error">{error}</div>}
       {data && call && (
         <>
-          {data.calls.length > 1 && <Chips n={data.calls.length} value={L} onChange={setLayer} prefix="Layer" />}
+          {data.calls.length > 1 && (
+            <Chips
+              n={data.calls.length}
+              value={L}
+              onChange={setLayer}
+              prefix={callPrefix(data)}
+              titles={data.calls.map((c) => c.label)}
+            />
+          )}
           <Chips n={data.n_heads} value={h} onChange={setHead} prefix="Head" />
           <p className="attn-pattern">
             <b>
@@ -313,7 +350,15 @@ function AttentionModal({
       <div className="attn-modal">
         <textarea className="attn-prompt" rows={2} value={prompt} onChange={(e) => onPrompt(e.target.value)} />
         <div className="attn-modal-bar">
-          {data.calls.length > 1 && <Chips n={data.calls.length} value={layer} onChange={onLayer} prefix="Layer" />}
+          {data.calls.length > 1 && (
+            <Chips
+              n={data.calls.length}
+              value={layer}
+              onChange={onLayer}
+              prefix={callPrefix(data)}
+              titles={data.calls.map((c) => c.label)}
+            />
+          )}
           <HeatLegend causal={data.causal} />
         </div>
         <div ref={grid} className={`attn-grid ${busy ? "attn-busy" : ""}`} style={{ gridTemplateColumns: `repeat(${cols}, 1fr)` }}>

@@ -17,8 +17,10 @@ import type { Catalog, Graph, Inference, RunInfo, StackInfo } from "../types";
 import { LayerNode, type LayerNodeType } from "./LayerNode";
 import { StageNode, type Stage, type StageData, type StageNodeType } from "./StageNode";
 import { InfoOverlay, LayerInfo, StageInfo } from "./InfoCard";
+import { labelShift, SideLabelEdge } from "./SideLabelEdge";
 
 const nodeTypes = { layer: LayerNode, stage: StageNode };
+const edgeTypes = { side: SideLabelEdge };
 type AnyNode = LayerNodeType | StageNodeType;
 const isStage = (id: string) => id.startsWith("@");
 
@@ -129,13 +131,23 @@ export function Canvas(props: CanvasProps) {
         const info = inference?.nodes[e.src];
         const shape = info?.out ? shapeText(info.out, info.dtype) : undefined;
         const multi = (specs[opOf(e.dst)]?.inputs[1] ?? 1) !== 1;
+        const dst = graph.nodes.find((n) => n.id === e.dst);
+        const passes =
+          dst?.op === "Block" &&
+          (dst.params.shared === true || Number(dst.params.repeat ?? 1) > 1) &&
+          graph.edges.some((o) => o.dst === e.dst && o.port > 0);
+        // Into a repeated block, the first input is the state each pass hands on; the rest are re-read every pass
+        const role = passes ? (e.port === 0 ? "carried" : "every pass") : multi ? `in ${e.port}` : null;
         const color = CATEGORY_COLORS[specs[opOf(e.src)]?.category ?? "shape"];
+        const label = shape && role ? `${role} · ${shape}` : shape;
+        const shift = label ? labelShift(pos, e.src, e.dst, label) : 0;
         return {
           id: `${e.src}->${e.dst}#${e.port}`,
+          type: shift ? "side" : undefined,
           source: e.src,
           target: e.dst,
-          data: { src: e.src, dst: e.dst },
-          label: shape && multi ? `in ${e.port} · ${shape}` : shape,
+          data: { src: e.src, dst: e.dst, shift },
+          label,
           labelStyle: { fontFamily: "var(--mono)", fontSize: 10, fill: "#475569" },
           labelBgStyle: { fill: "#fff", fillOpacity: 0.92 },
           labelBgPadding: [5, 2] as [number, number],
@@ -242,6 +254,7 @@ export function Canvas(props: CanvasProps) {
       nodes={nodes}
       edges={edges}
       nodeTypes={nodeTypes}
+      edgeTypes={edgeTypes}
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
       onConnect={onConnect}

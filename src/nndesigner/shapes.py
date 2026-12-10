@@ -148,13 +148,14 @@ def _infer_block(info: NodeInfo, root: Graph, stack: tuple[str, ...]) -> None:
     if len(inner.outputs) != 1:
         raise ShapeError(f"block {name!r} must have exactly one output, found {inner.outputs or 'none'}")
     out = inner.nodes[inner.outputs[0]].out
-    repeat = info.params["repeat"]
-    if repeat > 1:
-        if len(info.inputs) != 1:
-            raise ShapeError("only single-input blocks can be repeated")
-        if out != info.inputs[0]:
-            raise ShapeError(f"a repeated block must keep its shape, but {name!r} maps {info.inputs[0]} to {out}")
-    info.out, info.n_params, info.inner = out, inner.total_params * repeat, inner
+    repeat, shared = info.params["repeat"], info.params["shared"]
+    if (repeat > 1 or shared) and out != info.inputs[0]:
+        # each pass's output is the next pass's first input
+        what = "a looped" if shared else "a repeated"
+        raise ShapeError(f"{what} block must keep the shape of its first input, but {name!r} maps "
+                         f"{info.inputs[0]} to {out}")
+    copies = 1 if shared else repeat  # a loop runs one set of weights again and again
+    info.out, info.n_params, info.inner = out, inner.total_params * copies, inner
 
 
 def _tie(info: NodeInfo, nodes: dict[str, NodeInfo], graph: Graph) -> str | None:

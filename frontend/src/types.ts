@@ -246,6 +246,13 @@ export interface TokenizerInfo {
   error?: string;
 }
 
+/** A looped Block (shared weights): its id as "node" or "Block/node", and the passes it trains with. */
+export interface LoopInfo {
+  id: string;
+  block: string;
+  passes: number;
+}
+
 export interface StackInfo {
   doc: string;
   datasets: DatasetInfo[];
@@ -257,6 +264,7 @@ export interface StackInfo {
   tokenizer?: TokenizerInfo;
   training?: Record<string, number | string>;
   weights?: WeightsInfo | null;
+  loops?: LoopInfo[];
   run?: RunInfo | null;
   busy?: string | null;
 }
@@ -280,6 +288,7 @@ export interface GenResult {
   tokenizer: string;
   block_size: number;
   weights: WeightsInfo | null;
+  passes: Record<string, number>;
 }
 
 export interface TokenizeResult {

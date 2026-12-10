@@ -258,13 +258,9 @@ def _gpt(o: dict) -> Graph:
     return g
 
 
-def _llama(o: dict) -> Graph:
-    g = Graph("llama")
-    b = _B(g)
-    d, v = o["d_model"], o["vocab_size"]
-    b("tokens", "Input", shape=["B", "T"], dtype="long")
-    b("embed_tokens", "Embedding", "tokens", num_embeddings=v, embedding_dim=d)
-
+def _llama_blocks(g: Graph, o: dict) -> None:
+    """The MLP and DecoderLayer blocks of a Llama-style model."""
+    d = o["d_model"]
     _, m = _block(g, "MLP")
     m("gate_proj", "Linear", "x", out_features=o["d_ff"], bias=o["mlp_bias"])
     m("up_proj", "Linear", "x", out_features=o["d_ff"], bias=o["mlp_bias"])
@@ -281,8 +277,55 @@ def _llama(o: dict) -> Graph:
     k("mlp", "Block", "post_attention_layernorm", block="MLP")
     k("res2", "Add", "res1", "mlp")
 
+
+def _llama(o: dict) -> Graph:
+    g = Graph("llama")
+    b = _B(g)
+    d, v = o["d_model"], o["vocab_size"]
+    b("tokens", "Input", shape=["B", "T"], dtype="long")
+    b("embed_tokens", "Embedding", "tokens", num_embeddings=v, embedding_dim=d)
+    _llama_blocks(g, o)
     b("layers", "Block", "embed_tokens", block="DecoderLayer", repeat=o["n_layers"])
     b("norm", "RMSNorm", "layers", eps=o["rms_eps"])
+    b("lm_head", "Linear", "norm", out_features=v, bias=False,
+      tie_weight="embed_tokens" if o["tie_embeddings"] else None)
+    return g
+
+
+def _looped(o: dict) -> Graph:
+    """Recurrent depth: a prelude, one core block looped with shared weights
+    (the prelude's output fed in again on every pass), and a coda."""
+    g = Graph("looped")
+    b = _B(g)
+    d, v = o["d_model"], o["vocab_size"]
+    b("tokens", "Input", shape=["B", "T"], dtype="long")
+    b("embed_tokens", "Embedding", "tokens", num_embeddings=v, embedding_dim=d)
+    _llama_blocks(g, o)
+    seen = "embed_tokens"
+    if o["n_prelude"]:
+        seen = b("prelude", "Block", seen, block="DecoderLayer", repeat=o["n_prelude"])
+
+    core, c = _block(g, "LoopCore")  # x: the state, carried from pass to pass
+    injection = o["injection"]
+    if injection == "none":
+        state = "x"
+    elif injection in ("add", "concat"):
+        core.add_node(Node("inject", "Input", {"index": 1}))
+        if injection == "add":
+            state = c("mix", "Add", "x", "inject")
+        else:
+            c("mix", "Concat", "x", "inject", dim=-1)
+            state = c("adapter", "Linear", "mix", out_features=d, bias=False)
+    else:
+        raise TemplateError(f"injection must be add, concat or none, got {injection!r}")
+    c("layers", "Block", state, block="DecoderLayer", repeat=o["core_layers"])
+    # The state starts as the token embeddings and the prelude's view is injected on every pass;
+    # without injection the loop simply continues from the prelude
+    inputs = (seen,) if injection == "none" else ("embed_tokens", seen)
+    out = b("core", "Block", *inputs, block="LoopCore", repeat=o["passes"], shared=True)
+    if o["n_coda"]:
+        out = b("coda", "Block", out, block="DecoderLayer", repeat=o["n_coda"])
+    b("norm", "RMSNorm", out, eps=o["rms_eps"])
     b("lm_head", "Linear", "norm", out_features=v, bias=False,
       tie_weight="embed_tokens" if o["tie_embeddings"] else None)
     return g
@@ -390,6 +433,35 @@ TEMPLATES: dict[str, Template] = {t.id: t for t in [
         {"tiny": {},
          "llama-3.2-1b": {"vocab_size": 128256, "context": 131072, "d_model": 2048, "n_layers": 16, "n_heads": 32,
                           "n_kv_heads": 8, "d_ff": 8192, "rope_theta": 500000.0, "tie_embeddings": True}},
+    ),
+    Template(
+        "looped", "Looped transformer (recurrent depth)", "language modeling, test-time compute",
+        "One block of layers run again and again with the same weights, so depth costs no extra parameters. "
+        "A prelude reads the tokens, the core loops (seeing the prelude's output on every pass), a coda "
+        "writes the prediction. Generate with more passes than it trained with to give it more compute.",
+        {"vocab_size": 256, "context": 256, "d_model": 128, "n_heads": 4, "n_kv_heads": 2, "head_dim": None,
+         "d_ff": 384, "n_prelude": 1, "core_layers": 1, "passes": 4, "n_coda": 1, "injection": "add",
+         "activation": "SiLU", "rms_eps": 1e-5, "rope_theta": 10000.0, "tie_embeddings": True,
+         "qkv_bias": False, "out_bias": False, "mlp_bias": False, "attention": "explicit"},
+        {"vocab_size": "number of tokens", "context": "longest sequence (informational; RoPE has no table)",
+         "d_model": "width of the residual stream", "n_heads": "query heads",
+         "n_kv_heads": "key/value heads (< n_heads = grouped-query attention)",
+         "head_dim": "per-head width (default d_model / n_heads)", "d_ff": "MLP hidden width",
+         "n_prelude": "decoder layers before the loop (0 = none)",
+         "core_layers": "decoder layers inside the looped core", "passes": "times the core runs while training",
+         "n_coda": "decoder layers after the loop (0 = none)",
+         "injection": "how each pass sees the prelude's output: add, concat (then a linear adapter) or none",
+         "activation": "MLP gate activation (SiLU = SwiGLU)", "rms_eps": "RMSNorm epsilon",
+         "rope_theta": "RoPE base frequency", "tie_embeddings": "share the token embedding with the output layer",
+         "qkv_bias": "biases on q/k/v projections", "out_bias": "bias on the attention output",
+         "mlp_bias": "biases in the MLP", "attention": _ATTENTION_DOC},
+        _looped,
+        [_paper("Universal Transformers (Dehghani et al., 2018)", "https://arxiv.org/abs/1807.03819"),
+         _paper("Looped Transformers as Programmable Computers (Giannou et al., 2023)",
+                "https://arxiv.org/abs/2301.13196"),
+         _paper("Scaling up Test-Time Compute with Latent Reasoning: A Recurrent Depth Approach "
+                "(Geiping et al., 2025)", "https://arxiv.org/abs/2502.05171")],
+        {"tiny": {}},
     ),
 ]}
 

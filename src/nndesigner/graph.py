@@ -5,8 +5,10 @@ PyTorch; see ``shapes.py`` for inference and ``compile.py`` / ``codegen.py`` for
 turning it into a model.
 
 Blocks are named sub-graphs stored on the root graph (``graph.blocks``). A node
-with ``op="Block"`` and ``params={"block": name, "repeat": n}`` calls one. Inside
-a block, ``Input`` nodes receive the caller's inputs in ``index`` order.
+with ``op="Block"`` and ``params={"block": name, "repeat": n}`` calls one; with
+``"shared": True`` it loops one set of weights n times instead of stacking n
+copies. Inside a block, ``Input`` nodes receive the caller's inputs in ``index``
+order. Loops are calls, never edges, so the graph itself stays acyclic.
 """
 from __future__ import annotations
 

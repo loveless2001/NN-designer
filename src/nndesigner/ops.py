@@ -584,9 +584,13 @@ _op(OpSpec("Multiply", "merge", "Element-wise product, e.g. a gate.", [], (2, No
            lambda p, xs: Inferred(_same(xs, "Multiply"))))
 _op(OpSpec("Concat", "merge", "Join inputs along a dimension.",
            [Param("dim", "int", 1, "dimension to join along")], (2, None), "cat", _concat))
-_op(OpSpec("Block", "structure", "Call a reusable block (sub-graph), optionally repeated in sequence.",
+_op(OpSpec("Block", "structure",
+           "Call a reusable block (sub-graph), optionally repeated in sequence. When repeated, the first input "
+           "is carried from pass to pass and any others are fed in again on every pass.",
            [Param("block", "name", REQUIRED, "name of the block definition"),
-            Param("repeat", "int", 1, "stack this many copies, each with its own weights", min=1)],
+            Param("repeat", "int", 1, "how many times to run it in sequence", min=1),
+            Param("shared", "bool", False, "loop one set of weights (the pass count can change when generating) "
+                                          "instead of stacking copies that each have their own")],
            (1, None), "block"))
 
 CATEGORY_ORDER = ["io", "linear", "conv", "pool", "norm", "activation", "regularization",

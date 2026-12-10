@@ -24,7 +24,8 @@ def test_templates_match_published_parameter_counts(template, preset, count):
     assert inf.total_params == count
 
 
-SMALL = [("mlp", None), ("lenet5", None), ("cnn", None), ("resnet", "cifar-mini"), ("gpt", None), ("llama", None)]
+SMALL = [("mlp", None), ("lenet5", None), ("cnn", None), ("resnet", "cifar-mini"), ("gpt", None), ("llama", None),
+         ("looped", None)]
 
 
 @pytest.mark.parametrize("template,preset", SMALL)
@@ -48,6 +49,30 @@ def test_exported_code_computes_the_same_function(template, preset):
 def test_every_template_builds_with_defaults():
     for t in TEMPLATES.values():
         assert infer(build_template(t.id)).ok, t.id
+
+
+@pytest.mark.parametrize("injection", ["add", "concat", "none"])
+def test_looped_template_shares_its_core_and_exports_a_pass_count(injection):
+    from nndesigner.compile import loop_passes
+    torch.manual_seed(0)
+    g = build_template("looped", {"injection": injection})
+    inf = infer(g)
+    assert inf.ok, inf.errors
+    llama = infer(build_template("llama", {"n_layers": 6}))  # what the 1 + 4 + 1 layers would cost unshared
+    assert inf.total_params < llama.total_params
+    assert inf.nodes["core"].n_params == infer(build_template("llama", {"n_layers": 1})).nodes["layers"].n_params + (
+        128 * 256 if injection == "concat" else 0)
+    model = GraphModule(g, inf).eval()
+    ns: dict = {}
+    exec(compile(generate_code(g, inf), "<export>", "exec"), ns)
+    exported = ns[_camel(g.name)]()
+    exported.load_state_dict(model.state_dict())
+    exported.eval().core_passes = 7
+    xs = example_inputs(g, inf)
+    with torch.no_grad(), loop_passes({"core": 7}):
+        assert torch.allclose(model(*xs), exported(*xs), atol=1e-5)
+    with pytest.raises(TemplateError, match="injection"):
+        build_template("looped", {"injection": "mul"})
 
 
 def test_template_option_errors():

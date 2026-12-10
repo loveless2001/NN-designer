@@ -404,3 +404,31 @@ def test_old_format_weights(tmp_path, monkeypatch):
     assert (weights / f"{doc}.safetensors").is_file() and not (weights / f"{doc}.pt").exists()
     assert sorted(p.suffix for p in (tmp_path / "trash").glob("*.old-format-weights.*")) == [".json", ".pt"]
     assert "unusable" not in lab.stack(doc)["weights"] and lab.weights_meta(doc)["steps"] == 5
+
+
+def test_looped_model_trains_and_generates_with_more_passes(tmp_path):
+    ws = Workspace(tmp_path)
+    lab = get_lab(ws)
+    ws.add_document("loop", build_template("looped", {**{k: v for k, v in TINY.items() if k != "n_layers"},
+                                                      "passes": 3}))
+    lab.set_tokenizer("loop", "char", dataset="addition", fit_model=True)
+    assert lab.stack("loop")["loops"] == [{"id": "core", "block": "LoopCore", "passes": 3}]
+    lab.start("loop", QUICK)
+    finish(lab)
+    w = lab.stack("loop")["weights"]
+    assert w and w["matches_tokenizer"]
+
+    r = lab.generate("loop", "12+3=", 4, temperature=0, passes={"core": 6})
+    assert r["trained"] and r["passes"] == {"core": 6} and len(r["tokens"]) == 4
+    assert lab.generate("loop", "12+3=", 4, temperature=0)["passes"] == {"core": 3}
+    a = lab.attention("loop", prompt="12+3=", passes={"core": 5})
+    assert [c["label"] for c in a["calls"]] == ["prelude"] + [f"core, pass {i}" for i in range(1, 6)] + ["coda"]
+    assert a["passes"] == {"core": 5}
+    for bad, msg in (({"core": 0}, "from 1 to"), ({"core": 65}, "from 1 to"), ({"layers": 2}, "no looped block"),
+                     ({"core": "2"}, "whole number")):
+        with pytest.raises(LabError, match=msg):
+            lab.generate("loop", "1", 1, passes=bad)
+    # A plain stack keeps its old labels, and has no loops to set
+    ws.add_document("plain", build_template("llama", {**TINY, "n_layers": 2}))
+    assert [c["label"] for c in lab.attention("plain", prompt="hi")["calls"]] == ["Layer 1", "Layer 2"]
+    assert lab.stack("plain")["loops"] == []

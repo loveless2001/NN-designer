@@ -107,7 +107,14 @@ with a reason. Opening a design file never runs code from it.
   on the canvas closes it. The tokenizer, sampling and training cards show
   their code with your model's real numbers.
 - **Blocks** are reusable sub-graphs (like an `nn.Module` class). Double-click
-  one to open it; the breadcrumb leads back out. A repeat count stacks copies.
+  one to open it; the breadcrumb leads back out. A repeat count stacks copies,
+  each with its own weights (badge `×4`).
+- **Loops**: turn on `shared` and a block runs one set of weights again and
+  again (badge `↻ 4`, drawn dashed), for looped and recurrent-depth models
+  such as Universal Transformers. The first input is carried from pass to pass;
+  any other input is fed in again on every pass (input injection), and its
+  edge is labeled "every pass". The graph itself never has a cycle: a loop is
+  a block called several times.
 - **Agent edits** arrive live: the agent's changes glow, a note says what it
   did, and the activity panel marks each change as yours or the agent's.
   "Follow agent" switches to graphs the agent creates or opens.
@@ -160,6 +167,8 @@ Llama, Qwen2 and GPT-2 models. The canvas then draws the stack around it: a
   the last position's logits into probabilities and one token is sampled
   (temperature, top-k), then this repeats. Each output token shows how likely
   it was. Click one to see the probabilities of the tokens it was chosen from.
+  For a looped model, a slider runs the loop more or fewer times than it
+  trained with, to see whether extra passes (more compute per token) help.
 
 A tiny Llama (850K parameters) trains at about 17K tokens/s on a laptop CPU.
 In 300 steps (40 s) it learns to write grammatical sentences.
@@ -179,7 +188,8 @@ short description of its habit, such as "looks for '+'" or "mostly looks at the
 previous token", and "See all heads" puts them side by side. In a small model
 trained on `addition`, heads of the first layer learn to find the `+` and the
 line break, and at the `=` heads of the last layer look back at the digits
-being added.
+being added. In a looped model the heatmap has one grid per pass ("core,
+pass 3"), and the same slider changes how many passes it shows.
 
 ## MCP tools
 
@@ -198,8 +208,8 @@ being added.
 | `set_tokenizer`, `tokenize` | Choose the tokenizer (byte, char, bpe, huggingface) and see how it splits text |
 | `list_datasets`, `add_dataset` | Built-in datasets, or add text (inline or from an absolute path) |
 | `train` | Start, check or stop training; can wait for it and report loss, speed and a sample |
-| `generate` | Sample text, with each token's probability and the alternatives it beat |
-| `attention` | Run a prompt and report where each layer's heads look, and what each head tends to do |
+| `generate` | Sample text, with each token's probability and the alternatives it beat; `passes` runs loops more or fewer times |
+| `attention` | Run a prompt and report where each layer's heads look (per pass of a loop), and what each head tends to do |
 
 Edits are atomic (a failed edit changes nothing) and recorded with their
 author, so the canvas can show which changes the agent made. Unknown or
@@ -230,6 +240,7 @@ g.set_tokenizer("char", dataset="addition", fit_model=True)
 g.train(dataset="addition", steps=500)     # prints progress; Ctrl-C stops it
 print(g.generate("37+45=", 4, temperature=0))
 att = g.attention("37+45=")["weights"]     # tensor [layers, heads, query, key]
+g.generate("37+45=", 4, passes={"core": 8})   # a looped model, run 8 times per token
 model = g.module()                         # the trained model, to use in your own code
 g.show()                                   # switch the canvas to this graph
 ```
@@ -240,9 +251,15 @@ change between versions.
 ## Templates
 
 `mlp`, `lenet5`, `cnn` (VGG-style), `resnet` (presets resnet18, resnet34,
-cifar-mini), `gpt` (presets tiny-char, gpt2, gpt2-medium) and `llama`
-(presets tiny, llama-3.2-1b). Each links its source papers, and the tests
-check them against published parameter counts.
+cifar-mini), `gpt` (presets tiny-char, gpt2, gpt2-medium), `llama`
+(presets tiny, llama-3.2-1b) and `looped`. Each links its source papers, and
+the tests check them against published parameter counts.
+
+`looped` is a recurrent-depth transformer built from Llama layers: a prelude
+reads the tokens, one shared core block loops `passes` times while seeing the
+prelude's output on every pass (`injection`: add, concat or none), and a coda
+writes the prediction. Its exported code is one module in a `for` loop, with
+`self.core_passes` to change after training.
 
 ## Hugging Face import
 

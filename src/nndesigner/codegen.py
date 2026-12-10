@@ -81,6 +81,8 @@ class _Emitter:
             single_use = (len(consumers) == 1 and consumers[0] == nxt
                           and get_op(graph.nodes[nxt].op).kind != "identity")
             target = chain if (single_use and nid not in inf.outputs) else nid
+            if kind == "block" and target in args[1:]:  # a repeated block reads its later inputs on every pass
+                target = nid
             var[nid] = target
             if kind == "module":
                 if not info.module.cls.startswith("nn."):
@@ -89,8 +91,17 @@ class _Emitter:
                 fwd.append(f"{target} = self.{nid}({', '.join(args)})")
             elif kind == "block":
                 cls = self.block_class(info.params["block"], info.inner)
-                repeat = info.params["repeat"]
-                if repeat == 1:
+                repeat, shared = info.params["repeat"], info.params["shared"]
+                extra = "".join(f", {a}" for a in args[1:])  # fed in again on every pass
+                if shared:
+                    passes = _free_name(f"{nid}_passes", graph)
+                    init.append(f"self.{nid} = {cls}()  # one set of weights, looped")
+                    init.append(f"self.{passes} = {repeat}  # change it to run more or fewer passes")
+                    if target != args[0]:
+                        fwd.append(f"{target} = {args[0]}")
+                    fwd.append(f"for _ in range(self.{passes}):")
+                    fwd.append(f"    {target} = self.{nid}({target}{extra})")
+                elif repeat == 1:
                     init.append(f"self.{nid} = {cls}()")
                     fwd.append(f"{target} = self.{nid}({', '.join(args)})")
                 else:
@@ -98,7 +109,7 @@ class _Emitter:
                     if target != args[0]:
                         fwd.append(f"{target} = {args[0]}")
                     fwd.append(f"for block in self.{nid}:")
-                    fwd.append(f"    {target} = block({target})")
+                    fwd.append(f"    {target} = block({target}{extra})")
             elif kind == "add":
                 fwd.append(f"{target} = {' + '.join(args)}")
             elif kind == "mul":
@@ -124,6 +135,14 @@ class _Emitter:
         lines += ["", f"    def forward(self, {', '.join(ins)}):"]
         lines += [f"        {line}" for line in fwd]
         return "\n".join(lines)
+
+
+def _free_name(name: str, graph: Graph) -> str:
+    """``name``, or ``name_2``... if a layer already has that id."""
+    out, i = name, 2
+    while out in graph.nodes:
+        out, i = f"{name}_{i}", i + 1
+    return out
 
 
 def generate_code(graph: Graph, inference: Inference | None = None, class_name: str | None = None) -> str:

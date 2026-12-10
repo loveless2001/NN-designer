@@ -134,15 +134,23 @@ def explain_node(doc: Document, node_id: str, block: str | None = None) -> dict:
         if info.tied_to:
             init += ["# weight tying: one tensor for both layers", f"self.{node_id}.weight = self.{info.tied_to}.weight"]
     elif spec.kind == "block":
-        cls_name, repeat = _camel(info.params["block"]), info.params["repeat"]
-        if repeat == 1:
+        cls_name, repeat, shared = _camel(info.params["block"]), info.params["repeat"], info.params["shared"]
+        extra = "".join(f", {a}" for a in args[1:])
+        again = [f"    # {', '.join(args[1:])} {'is' if len(args) == 2 else 'are'} fed in again on every pass"] \
+            if extra else []
+        if shared:
+            init += [f"# one set of weights, run {repeat} times", f"self.{node_id} = {cls_name}()",
+                     f"self.{node_id}_passes = {repeat}  # can change after training"]
+            fwd += [f"{node_id} = {args[0]}", f"for _ in range(self.{node_id}_passes):", *again,
+                    f"    # {flow}", f"    {node_id} = self.{node_id}({node_id}{extra})"]
+        elif repeat == 1:
             init.append(f"self.{node_id} = {cls_name}()")
             fwd += [f"# {flow}", f"{node_id} = self.{node_id}({', '.join(args)})"]
         else:
             init += [f"# {repeat} copies, each with its own weights",
                      f"self.{node_id} = nn.ModuleList([{cls_name}() for _ in range({repeat})])"]
-            fwd += [f"{node_id} = {args[0]}", f"for block in self.{node_id}:",
-                    f"    # {flow}", f"    {node_id} = block({node_id})"]
+            fwd += [f"{node_id} = {args[0]}", f"for block in self.{node_id}:", *again,
+                    f"    # {flow}", f"    {node_id} = block({node_id}{extra})"]
     elif spec.kind in ("add", "mul"):
         fwd += [f"# {flow}", f"{node_id} = {(' + ' if spec.kind == 'add' else ' * ').join(args)}"]
     elif spec.kind == "cat":
@@ -158,6 +166,7 @@ def explain_node(doc: Document, node_id: str, block: str | None = None) -> dict:
         "helper": helper, "weights": weights, "params": info.n_params, "tied_to": info.tied_to,
         "inputs": [str(s) for s in info.inputs], "out": shape_out if info.out else None, "error": info.error,
         "repeat": info.params.get("repeat") if spec.kind == "block" else None,
+        "shared": bool(info.params.get("shared")) if spec.kind == "block" else None,
         "block_params": info.inner.total_params if spec.kind == "block" and info.inner else None,
     }
 

@@ -105,10 +105,61 @@ def test_repeated_block_must_keep_shape():
     g.blocks["Grow"] = b
     g.add_node(Node("stack", "Block", {"block": "Grow", "repeat": 3}))
     g.connect("x", "stack")
-    assert "must keep its shape" in infer(g).errors[0]
+    assert "must keep the shape of its first input" in infer(g).errors[0]
     g.nodes["stack"].params["repeat"] = 1
     inf = infer(g)
     assert inf.ok and inf.nodes["stack"].out.shape == ("B", 16)
+    g.nodes["stack"].params["shared"] = True  # even one pass of a loop must hand its output to the next
+    assert "a looped block must keep" in infer(g).errors[0]
+
+
+def _injecting_block(g):
+    """Step(x, e) = tanh(Linear(x + e)): a state plus an input fed in on every pass."""
+    b = Graph("Step")
+    b.add_node(Node("x", "Input", {"index": 0}))
+    b.add_node(Node("e", "Input", {"index": 1}))
+    b.add_node(Node("mix", "Add"))
+    b.connect("x", "mix", 0)
+    b.connect("e", "mix", 1)
+    b.add_node(Node("fc", "Linear", {"out_features": 8}))
+    b.connect("mix", "fc")
+    b.add_node(Node("act", "Tanh"))
+    b.connect("fc", "act")
+    g.blocks["Step"] = b
+
+
+def test_looped_block_shares_one_set_of_weights_and_reinjects_inputs():
+    import torch
+
+    from nndesigner.compile import GraphModule, loop_passes
+    g = chain(("x", "Input", {"shape": ["B", 8]}))
+    _injecting_block(g)
+    for nid, shared in (("loop", True), ("stack", False)):
+        g.add_node(Node(nid, "Block", {"block": "Step", "repeat": 3, "shared": shared}))
+        g.connect("x", nid, 0)
+        g.connect("x", nid, 1)  # one layer may feed two inputs of the same block
+    inf = infer(g)
+    assert inf.ok, inf.errors
+    one = 8 * 8 + 8
+    assert inf.nodes["loop"].n_params == one and inf.nodes["stack"].n_params == 3 * one
+    m = GraphModule(g, inf)
+    assert sum(p.numel() for p in m.loop.parameters()) == one
+
+    x = torch.randn(2, 8)
+    h = x
+    for _ in range(3):
+        h = torch.tanh(m.loop.fc(h + x))
+    s = x
+    for k in range(3):
+        s = torch.tanh(m.stack[k].fc(s + x))
+    with torch.no_grad():
+        outs = dict(zip(inf.outputs, m(x)))
+        assert torch.allclose(outs["loop"], h) and torch.allclose(outs["stack"], s)
+        with loop_passes({"loop": 5}):
+            more = dict(zip(inf.outputs, m(x)))
+    for _ in range(2):
+        h = torch.tanh(m.loop.fc(h + x))
+    assert torch.allclose(more["loop"], h) and torch.allclose(more["stack"], s)  # only loops change
 
 
 def test_weight_tying_checks_shapes_and_shares_params():

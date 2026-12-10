@@ -18,7 +18,8 @@ function LayerNodeView({ data, selected }: NodeProps<LayerNodeType>) {
   const isInput = node.op === "Input";
   const isBlock = node.op === "Block";
   const repeat = Number(node.params.repeat ?? 1);
-  const classes = ["layer", selected && "selected", info?.error && "has-error", flash && "flash", isBlock && "is-block"]
+  const looped = isBlock && node.params.shared === true;
+  const classes = ["layer", selected && "selected", info?.error && "has-error", flash && "flash", isBlock && "is-block", looped && "is-loop"]
     .filter(Boolean)
     .join(" ");
 
@@ -47,7 +48,17 @@ function LayerNodeView({ data, selected }: NodeProps<LayerNodeType>) {
           {info.error}
         </div>
       )}
-      {isBlock && repeat > 1 && <div className="repeat-badge">×{repeat}</div>}
+      {looped ? (
+        <div className="repeat-badge loop" title={`one set of weights, run ${repeat} times`}>
+          ↻ {repeat}
+        </div>
+      ) : (
+        isBlock && repeat > 1 && (
+          <div className="repeat-badge" title={`${repeat} copies, each with its own weights`}>
+            ×{repeat}
+          </div>
+        )
+      )}
       <Handle type="source" position={Position.Bottom} />
     </div>
   );

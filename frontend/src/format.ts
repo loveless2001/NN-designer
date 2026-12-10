@@ -101,6 +101,7 @@ export function paramSummary(node: GNode): string {
     case "Dropout":
       return `p = ${p.p ?? 0.1}`;
     case "Block":
+      if (p.shared === true) return `${p.block} looped, shared weights`;
       return `${p.block}${p.repeat && Number(p.repeat) > 1 ? ` × ${p.repeat}` : ""}`;
     default: {
       const entries = Object.entries(p).filter(([k]) => k !== "eps");

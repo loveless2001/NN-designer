@@ -550,6 +550,19 @@ button.link {
   font: 650 11px var(--mono);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
 }
+.repeat-badge.loop {
+  background: #fff;
+  color: var(--c);
+  border: 1.5px solid var(--c);
+}
+.layer.is-loop {
+  /* one set of weights: no stack of copies behind it */
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  border-style: dashed;
+}
+.layer.is-loop.selected {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 22%, transparent);
+}
 .layer .react-flow__handle {
   width: 10px;
   height: 10px;

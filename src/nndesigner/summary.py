@@ -37,7 +37,9 @@ def _block_calls(inf: Inference, graph: Graph, root: Graph, found: dict) -> None
         if graph.nodes[nid].op == "Block" and info.inner is not None:
             name = info.params["block"]
             entry = found.setdefault(name, {"inner": info.inner, "callers": []})
-            entry["callers"].append(f"{nid} x{info.params['repeat']}" if info.params["repeat"] > 1 else nid)
+            rep, shared = info.params["repeat"], info.params["shared"]
+            entry["callers"].append(f"{nid} looped x{rep}, shared weights" if shared
+                                    else f"{nid} x{rep}" if rep > 1 else nid)
             if name in root.blocks:
                 _block_calls(info.inner, root.blocks[name], root, found)
 

@@ -100,6 +100,7 @@ type Explain = {
   out: string | null;
   error: string | null;
   repeat: number | null;
+  shared: boolean | null;
   block_params: number | null;
 };
 
@@ -188,9 +189,14 @@ export function LayerInfo({
       )}
       {ex && isBlock && ex.block_params != null && (
         <p className="info-note">
-          {ex.repeat && ex.repeat > 1
-            ? `${ex.repeat} copies × ${fullCount(ex.block_params)} parameters = ${fullCount(ex.repeat * ex.block_params)}. `
-            : `${fullCount(ex.block_params)} parameters. `}
+          {ex.shared
+            ? `One set of ${fullCount(ex.block_params)} parameters, run ${ex.repeat} times: depth without extra weights. `
+            : ex.repeat && ex.repeat > 1
+              ? `${ex.repeat} copies × ${fullCount(ex.block_params)} parameters = ${fullCount(ex.repeat * ex.block_params)}. `
+              : `${fullCount(ex.block_params)} parameters. `}
+          {(ex.shared || (ex.repeat ?? 1) > 1) &&
+            ex.inputs.length > 1 &&
+            `Its first input is carried from pass to pass; the other${ex.inputs.length > 2 ? "s are" : " is"} fed in again on every pass. `}
           Double-click to open it.
         </p>
       )}
