@@ -1,4 +1,4 @@
-"""Command line: ``nndesigner serve | templates | show``."""
+"""Command line: ``nndesigner serve | templates | show | doctor``."""
 from __future__ import annotations
 
 import argparse
@@ -42,7 +42,15 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--preset", help="template preset")
     show.add_argument("--export", metavar="FILE.py", help="also write PyTorch code to this file")
 
+    doctor = sub.add_parser("doctor", help="check which CPU/GPU can run models here, and how to enable a GPU")
+    doctor.add_argument("--json", action="store_true", help="print the report as JSON")
+    doctor.add_argument("--quick", action="store_true", help="skip the device checks and throughput estimate")
+
     args = parser.parse_args(argv)
+    if args.cmd == "doctor":
+        from . import doctor as doc
+        argv_doctor = (["--json"] if args.json else []) + (["--quick"] if args.quick else [])
+        return doc.main(argv_doctor)
     if args.cmd == "templates":
         from .summary import templates_catalog
         print(templates_catalog())

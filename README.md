@@ -31,6 +31,19 @@ Without the server:
 .venv\Scripts\nndesigner show https://huggingface.co/HuggingFaceTB/SmolLM2-135M
 ```
 
+## Check your hardware
+
+```powershell
+.venv\Scripts\nndesigner doctor
+```
+
+Lists the GPUs the operating system reports and the devices PyTorch can
+use, runs a quick correctness check and speed estimate on each, and names
+the device models will run on. When the machine has a GPU that PyTorch
+cannot use (most often a CPU-only PyTorch on a machine with an NVIDIA card),
+it prints the command that fixes it for this environment. `--json` gives
+the same report for scripts, and `--quick` skips the checks.
+
 ## The canvas
 
 - **Palette** on the left: click a layer to add it after the selected one (it
@@ -124,7 +137,8 @@ src/nndesigner/
   mcp_server.py MCP tools
   web.py        canvas: JSON API, live event stream, static files
   web/          the built canvas (from frontend/)
-  cli.py        nndesigner serve | templates | show
+  doctor.py     hardware check: GPUs, PyTorch devices, fixes
+  cli.py        nndesigner serve | templates | show | doctor
 frontend/       React + React Flow source for the canvas
 ```
 
