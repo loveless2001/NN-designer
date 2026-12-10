@@ -137,5 +137,52 @@ class CausalMask(nn.Module):
         return scores.masked_fill(future, float("-inf"))
 
 
+class Experts(nn.ModuleList):
+    """Mixture of experts. Each token goes to the top_k experts its router
+    scores highest; their outputs are summed, weighted by the router's
+    probabilities. Only the chosen experts run for a token. While training,
+    aux_loss holds a load-balancing loss to add to the main loss."""
+
+    def __init__(self, experts, top_k=2, normalize=True, balance=0.0):
+        super().__init__(experts)
+        self.top_k, self.normalize, self.balance = top_k, normalize, balance
+        self.aux_loss = None
+
+    def forward(self, x, logits):
+        shape = x.shape
+        x = x.reshape(-1, shape[-1])  # one row per token
+        probs = logits.reshape(-1, len(self)).float().softmax(dim=-1)
+        weight, chosen = probs.topk(self.top_k, dim=-1)  # [tokens, top_k]
+        if self.normalize:
+            weight = weight / weight.sum(dim=-1, keepdim=True)
+        out = None
+        for e, expert in enumerate(self):
+            token, slot = (chosen == e).nonzero(as_tuple=True)  # the tokens routed to this expert
+            if token.numel() == 0:
+                continue
+            y = expert(x[token]) * weight[token, slot, None].to(x.dtype)
+            if out is None:
+                out = x.new_zeros(x.shape[0], y.shape[-1])
+            out = out.index_add(0, token, y)
+        if out is None:  # no tokens at all
+            out = self[0](x)
+        if self.training and self.balance:
+            # Switch Transformer: share of tokens each expert gets x its mean probability;
+            # smallest when both are spread evenly over the experts
+            share = F.one_hot(chosen, len(self)).float().sum(dim=1).mean(dim=0) / self.top_k
+            self.aux_loss = self.balance * len(self) * (share * probs.mean(dim=0)).sum()
+        return out.reshape(*shape[:-1], out.shape[-1])
+
+
 HELPER_CLASSES = {c.__name__: c for c in (PositionalEmbedding, SelfAttention, SplitHeads, MergeHeads, RoPE,
-                                          RepeatKV, MatMul, CausalMask)}
+                                          RepeatKV, MatMul, CausalMask, Experts)}
+
+
+def balance_loss(model: nn.Module):
+    """The load-balancing losses its mixture-of-experts layers set in the last
+    forward pass, summed (0 when it has none)."""
+    losses = [m.aux_loss for m in model.modules() if isinstance(m, Experts) and m.aux_loss is not None]
+    for m in model.modules():
+        if isinstance(m, Experts):
+            m.aux_loss = None
+    return sum(losses) if losses else 0.0

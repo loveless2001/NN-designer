@@ -6,7 +6,7 @@ Reads three small things:
   * the safetensors *headers* (every tensor's name, dtype and shape, fetched
     with HTTP range requests, a few hundred KB even for 70B models).
 
-Known architecture families (Llama, Mistral, Qwen2, GPT-2) become editable
+Known architecture families (Llama, Mistral, Mixtral, Qwen2, GPT-2) become editable
 layer graphs, and the graph's parameter count is checked against the
 checkpoint. Anything else becomes a read-only module tree built from the
 tensor names, so every safetensors model can at least be looked at.
@@ -79,7 +79,7 @@ def map_config(cfg: dict) -> tuple[str, dict, list[str]] | None:
     """Map a transformers config to (template id, options, notes), or None."""
     mt = cfg.get("model_type")
     notes: list[str] = []
-    if mt in ("llama", "mistral", "qwen2"):
+    if mt in ("llama", "mistral", "qwen2", "mixtral"):
         d, h = cfg["hidden_size"], cfg["num_attention_heads"]
         head_dim = cfg.get("head_dim")
         act = _ACT.get(str(cfg.get("hidden_act", "silu")))
@@ -107,8 +107,12 @@ def map_config(cfg: dict) -> tuple[str, dict, list[str]] | None:
         if scaling:
             kind = scaling.get("rope_type") or scaling.get("type") or "custom"
             notes.append(f"RoPE scaling ({kind}) is not modeled; it changes positions, not weights.")
-        if cfg.get("sliding_window") and mt == "mistral":
+        if cfg.get("sliding_window") and mt in ("mistral", "mixtral"):
             notes.append("Sliding-window attention is modeled as full causal attention.")
+        if mt == "mixtral":
+            opts.update(n_experts=cfg["num_local_experts"], top_k=cfg.get("num_experts_per_tok", 2),
+                        normalize=True, balance=float(cfg.get("router_aux_loss_coef", 0.01)))
+            return "moe", opts, notes
         return "llama", opts, notes
     if mt == "gpt2":
         opts = {

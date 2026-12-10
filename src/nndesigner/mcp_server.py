@@ -37,6 +37,10 @@ set of weights n times instead (looped / recurrent-depth models). A repeated
 block carries its first input from pass to pass and feeds any other inputs in
 again on every pass (input injection). generate and attention take passes,
 e.g. {"core": 8}, to run a loop more or fewer times than it trained with.
+Mixture of experts: an 'Experts' layer takes the tokens and a router's scores
+(a Linear with out_features = num_experts) and sends each token to its top_k
+copies of a block; the moe template builds one, and routing shows where
+tokens go.
 Imported large models can be shrunk with resize_model before test_forward.
 Graphs save themselves in the workspace after every change. To keep a design
 next to code, save_graph writes its file to an absolute path; open_graph reads
@@ -436,6 +440,34 @@ def _add_lab_tools(ws: Workspace, tool) -> None:
                     top = sorted(range(len(row)), key=lambda j: -row[j])[:3]
                     last = ", ".join(f"{toks[j]!r}@{j} {_pct(row[j])}" for j in top)
                     lines.append(f"{c['label']} head {h}: {pattern}; last token looks at {last}")
+            return "\n".join(lines)
+
+        return await anyio.to_thread.run_sync(run)
+
+    @tool
+    async def routing(prompt: str, node: str | None = None, block: str | None = None,
+                      passes: dict[str, int] | None = None, graph: str | None = None) -> str:
+        """Look inside a mixture of experts: run prompt through a language
+        model and report, for every Experts layer call, how the router spread
+        the tokens (each expert's share, idle experts) and which experts each
+        token went to with what weight. node/block default to the first
+        Experts layer."""
+        def run() -> str:
+            r = lab.routing(graph, node, block, prompt, passes=passes)
+            toks = [t["text"] for t in r["tokens"]]
+            state = "trained" if r["trained"] else "UNTRAINED (random weights)"
+            where = f"{r['block'] + '/' if r['block'] else ''}{r['node']}"
+            lines = [f"routing at {where}: {r['n_experts']} experts, top {r['top_k']}, {state}, "
+                     f"{len(toks)} tokens"]
+            if r["note"]:
+                lines.append(r["note"])
+            for c in r["calls"]:
+                share = " ".join(f"e{e + 1} {_pct(x)}" for e, x in enumerate(c["load"]))
+                lines.append(f"{c['label']}: {c['summary']} ({share})")
+                tokens = ", ".join(
+                    f"{toks[t]!r}->" + "+".join(f"e{e + 1} {_pct(w)}" for e, w in zip(c["chosen"][t], c["weights"][t]))
+                    for t in range(min(len(toks), 12)))
+                lines.append(f"  {tokens}" + (" ..." if len(toks) > 12 else ""))
             return "\n".join(lines)
 
         return await anyio.to_thread.run_sync(run)

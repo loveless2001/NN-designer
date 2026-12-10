@@ -100,6 +100,8 @@ export function paramSummary(node: GNode): string {
       return `sums to 1 over dim ${p.dim ?? -1}`;
     case "Dropout":
       return `p = ${p.p ?? 0.1}`;
+    case "Experts":
+      return `${p.block ?? "?"} × ${p.num_experts ?? 8}, top ${p.top_k ?? 2} per token`;
     case "Block":
       if (p.shared === true) return `${p.block} looped, shared weights`;
       return `${p.block}${p.repeat && Number(p.repeat) > 1 ? ` × ${p.repeat}` : ""}`;

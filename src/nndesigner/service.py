@@ -97,7 +97,7 @@ def explain_node(doc: Document, node_id: str, block: str | None = None) -> dict:
     import torch
 
     from . import helpers
-    from .codegen import _camel
+    from .codegen import _camel, experts_options
     from .compile import make_module
 
     graph, inf = graph_at(doc, block)
@@ -151,6 +151,18 @@ def explain_node(doc: Document, node_id: str, block: str | None = None) -> dict:
                      f"self.{node_id} = nn.ModuleList([{cls_name}() for _ in range({repeat})])"]
             fwd += [f"{node_id} = {args[0]}", f"for block in self.{node_id}:", *again,
                     f"    # {flow}", f"    {node_id} = block({node_id}{extra})"]
+    elif spec.kind == "experts":
+        p = info.params
+        cls_name = _camel(p["block"])
+        init += [f"# {p['num_experts']} copies of {cls_name}, each with its own weights; "
+                 f"each token runs {p['top_k']} of them",
+                 f"self.{node_id} = Experts([{cls_name}() for _ in range({p['num_experts']})]{experts_options(p)})"]
+        fwd += [f"# {args[1]}: the router's score for each expert, per token",
+                f"# {flow}", f"{node_id} = self.{node_id}({', '.join(args)})"]
+        if p["balance"]:
+            fwd += ["# while training: loss = loss + self." + node_id + ".aux_loss"]
+        src = textwrap.dedent(inspect.getsource(helpers.Experts.forward)).strip().splitlines()
+        helper = {"name": "Experts", "doc": inspect.getdoc(helpers.Experts) or "", "source": "\n".join(src[:40])}
     elif spec.kind in ("add", "mul"):
         fwd += [f"# {flow}", f"{node_id} = {(' + ' if spec.kind == 'add' else ' * ').join(args)}"]
     elif spec.kind == "cat":
@@ -167,7 +179,9 @@ def explain_node(doc: Document, node_id: str, block: str | None = None) -> dict:
         "inputs": [str(s) for s in info.inputs], "out": shape_out if info.out else None, "error": info.error,
         "repeat": info.params.get("repeat") if spec.kind == "block" else None,
         "shared": bool(info.params.get("shared")) if spec.kind == "block" else None,
-        "block_params": info.inner.total_params if spec.kind == "block" and info.inner else None,
+        "block_params": info.inner.total_params if spec.kind in ("block", "experts") and info.inner else None,
+        "experts": info.params.get("num_experts") if spec.kind == "experts" else None,
+        "top_k": info.params.get("top_k") if spec.kind == "experts" else None,
     }
 
 

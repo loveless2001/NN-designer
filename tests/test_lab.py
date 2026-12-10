@@ -432,3 +432,31 @@ def test_looped_model_trains_and_generates_with_more_passes(tmp_path):
     ws.add_document("plain", build_template("llama", {**TINY, "n_layers": 2}))
     assert [c["label"] for c in lab.attention("plain", prompt="hi")["calls"]] == ["Layer 1", "Layer 2"]
     assert lab.stack("plain")["loops"] == []
+
+
+def test_mixture_of_experts_trains_and_shows_its_routing(tmp_path):
+    ws = Workspace(tmp_path)
+    lab = get_lab(ws)
+    ws.add_document("moe", build_template("moe", {**TINY, "n_layers": 2, "n_experts": 4, "d_ff": 32}))
+    lab.set_tokenizer("moe", "char", dataset="addition", fit_model=True)
+    lab.start("moe", QUICK)
+    finish(lab)
+    assert lab.stack("moe")["weights"]["matches_tokenizer"]
+
+    r = lab.routing("moe", prompt="12+3=15")
+    assert r["trained"] and (r["n_experts"], r["top_k"]) == (4, 2)
+    assert [c["label"] for c in r["calls"]] == ["Layer 1", "Layer 2"]
+    c = r["calls"][0]
+    assert len(c["probs"]) == len(r["tokens"]) == 7 and len(c["probs"][0]) == 4
+    assert all(len(set(row)) == 2 for row in c["chosen"])  # two different experts per token
+    assert all(abs(sum(w) - 1) < 1e-3 for w in c["weights"])  # normalize: the chosen weights sum to 1
+    assert abs(sum(c["load"]) - 1) < 1e-3 and c["summary"]
+    with pytest.raises(LabError, match="no Experts layer"):
+        lab.routing("moe", node="gate", block="SparseMoE", prompt="1")
+    plain = tiny_llama(ws, "plain")
+    with pytest.raises(LabError, match="has no Experts layer"):
+        lab.routing(plain, prompt="1")
+
+    mcp = create_server(ws)
+    text = str(asyncio.run(mcp.call_tool("routing", {"prompt": "12+3=", "graph": "moe"})))
+    assert "4 experts, top 2" in text and "Layer 2:" in text and "->e" in text

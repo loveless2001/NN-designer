@@ -22,7 +22,7 @@ export function Palette({ catalog, blocks, currentBlock, hasSelection, onAdd, on
         ops: catalog.ops.filter(
           (o) =>
             o.category === cat &&
-            o.name !== "Block" &&
+            cat !== "structure" &&
             (!q || o.name.toLowerCase().includes(q) || o.summary.toLowerCase().includes(q)),
         ),
       }))
@@ -84,6 +84,24 @@ export function Palette({ catalog, blocks, currentBlock, hasSelection, onAdd, on
           <button className="op new-block" onClick={onNewBlock}>
             + New block
           </button>
+          {catalog.ops
+            .filter((o) => o.category === "structure" && o.name !== "Block")
+            .map((o) => {
+              const expert = blocks.find((b) => b !== currentBlock);
+              return (
+                <button
+                  key={o.name}
+                  className="op"
+                  style={{ "--c": CATEGORY_COLORS.structure } as CSSProperties}
+                  disabled={!expert}
+                  title={expert ? o.summary : "Make a block first: each expert is a copy of a block"}
+                  onClick={() => expert && onAdd(o.name, { block: expert })}
+                >
+                  <span className="dot" />
+                  {o.name === "Experts" ? "Experts (mixture)" : o.name}
+                </button>
+              );
+            })}
         </section>
       </div>
       <p className="hint">

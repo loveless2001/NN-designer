@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 
 from .graph import Graph
-from .helpers import HELPER_CLASSES
+from .helpers import HELPER_CLASSES, Experts
 from .ops import ModuleCall, get_op
 from .shapes import Inference, _ancestors, infer
 
@@ -85,6 +85,13 @@ class GraphModule(nn.Module):
                 for c in copies:
                     c._block = info.params["block"]
                 self.add_module(nid, copies[0] if len(copies) == 1 else nn.ModuleList(copies))
+            elif kind == "experts":
+                bdef = root.blocks[info.params["block"]]
+                experts = [GraphModule(bdef, info.inner, root) for _ in range(info.params["num_experts"])]
+                for c in experts:
+                    c._block = info.params["block"]
+                self.add_module(nid, Experts(experts, info.params["top_k"], info.params["normalize"],
+                                             info.params["balance"]))
             self._steps.append((nid, kind, graph.inputs_of(nid), info.params, repeat))
         for nid, *_ in self._steps:
             tie = inference.nodes[nid].tied_to
@@ -101,7 +108,7 @@ class GraphModule(nn.Module):
         env = dict(zip(self._inputs, args))
         for nid, kind, srcs, params, repeat in self._steps:
             ins = [env[s] for s in srcs]
-            if kind == "module":
+            if kind in ("module", "experts"):
                 env[nid] = getattr(self, nid)(*ins)
             elif kind == "block":
                 mod = getattr(self, nid)

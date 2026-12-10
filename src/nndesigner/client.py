@@ -265,6 +265,18 @@ class RemoteGraph:
                                                       "seed": seed, "passes": passes})
         return r if details else r["text"]
 
+    def routing(self, prompt: str, node: str | None = None, block: str | None = None,
+                max_tokens: int = 48, passes: dict[str, int] | None = None) -> dict:
+        """Where a mixture of experts sends each token. Adds ``probs``, a
+        tensor [calls, tokens, experts] of router probabilities (one call per
+        layer), and ``pieces``, the tokens as text, to the app's answer."""
+        import torch
+        r = self.app._post(self._path("/routing"), {"prompt": prompt, "node": node, "block": block,
+                                                     "max_tokens": max_tokens, "passes": passes})
+        r["probs"] = torch.tensor([c["probs"] for c in r["calls"]])
+        r["pieces"] = [t["text"] for t in r["tokens"]]
+        return r
+
     def attention(self, prompt: str, node: str | None = None, block: str | None = None,
                   max_tokens: int = 48, passes: dict[str, int] | None = None) -> dict:
         """Where each token looks. Adds ``weights``, a tensor [calls, heads,

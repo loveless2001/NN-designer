@@ -34,12 +34,16 @@ def node_line(graph: Graph, nid: str, info: NodeInfo | None) -> str:
 def _block_calls(inf: Inference, graph: Graph, root: Graph, found: dict) -> None:
     """Find, for every block, the first call's inner inference and all callers."""
     for nid, info in inf.nodes.items():
-        if graph.nodes[nid].op == "Block" and info.inner is not None:
+        op = graph.nodes[nid].op
+        if op in ("Block", "Experts") and info.inner is not None:
             name = info.params["block"]
             entry = found.setdefault(name, {"inner": info.inner, "callers": []})
-            rep, shared = info.params["repeat"], info.params["shared"]
-            entry["callers"].append(f"{nid} looped x{rep}, shared weights" if shared
-                                    else f"{nid} x{rep}" if rep > 1 else nid)
+            if op == "Experts":
+                entry["callers"].append(f"{nid} as {info.params['num_experts']} experts, top {info.params['top_k']}")
+            else:
+                rep, shared = info.params["repeat"], info.params["shared"]
+                entry["callers"].append(f"{nid} looped x{rep}, shared weights" if shared
+                                        else f"{nid} x{rep}" if rep > 1 else nid)
             if name in root.blocks:
                 _block_calls(info.inner, root.blocks[name], root, found)
 

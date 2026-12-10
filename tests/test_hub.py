@@ -61,6 +61,25 @@ def test_mapped_import_is_verified_against_the_checkpoint(tie):
     assert r.graph.meta["source"]["repo"] == "org/tiny-llama"
 
 
+def test_mixtral_maps_to_the_moe_template():
+    cfg = llama_config(tie=False, model_type="mixtral", num_local_experts=4, num_experts_per_tok=2,
+                       router_aux_loss_coef=0.02)
+    tensors = llama_tensors(cfg)
+    d, f = cfg["hidden_size"], cfg["intermediate_size"]
+    for i in range(cfg["num_hidden_layers"]):  # Mixtral stores a router and 4 experts where Llama has one MLP
+        p = f"model.layers.{i}."
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            del tensors[p + f"mlp.{name}.weight"]
+        tensors[p + "block_sparse_moe.gate.weight"] = {"shape": [4, d], "dtype": "F32"}
+        for e in range(4):
+            for w, shape in (("w1", [f, d]), ("w3", [f, d]), ("w2", [d, f])):
+                tensors[p + f"block_sparse_moe.experts.{e}.{w}.weight"] = {"shape": shape, "dtype": "F32"}
+    r = build_import("org/tiny-mixtral", CARD, cfg, tensors)
+    assert r.template == "moe" and r.verified is True, r.notes
+    opts = r.graph.meta["template"]["options"]
+    assert (opts["n_experts"], opts["top_k"], opts["balance"]) == (4, 2, 0.02)
+
+
 def test_mismatch_is_reported_not_hidden():
     cfg = llama_config()
     tensors = llama_tensors(cfg)

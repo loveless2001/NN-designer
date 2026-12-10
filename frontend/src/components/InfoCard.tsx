@@ -5,6 +5,7 @@ import { CATEGORY_COLORS, CATEGORY_LABELS, fullCount, safeUrl, shapeText } from 
 import type { GNode, NodeInfo, OpSpec, RunInfo, StackInfo, TokenizeResult } from "../types";
 import type { Stage } from "./StageNode";
 import { AttentionPreview } from "./Attention";
+import { RoutingPreview } from "./Routing";
 
 const CARD_W = 384;
 const GAP = 12;
@@ -102,6 +103,8 @@ type Explain = {
   repeat: number | null;
   shared: boolean | null;
   block_params: number | null;
+  experts: number | null;
+  top_k: number | null;
 };
 
 /** What a layer is: description, shapes, its PyTorch code, its weights, its paper. */
@@ -136,12 +139,13 @@ export function LayerInfo({
   const color = CATEGORY_COLORS[spec?.category ?? "shape"] ?? "#64748b";
   const paper = spec?.paper && safeUrl(spec.paper.url) ? spec.paper : null;
   const isBlock = node.op === "Block";
+  const isExperts = node.op === "Experts";
   return (
     <>
       <header className="info-head">
         <span className="info-op" style={{ color }}>
           <i style={{ background: color }} />
-          {isBlock ? `Block · ${node.params.block}` : node.op}
+          {isBlock ? `Block · ${node.params.block}` : isExperts ? `Experts · ${node.params.block}` : node.op}
         </span>
         {(() => {
           const kind = CATEGORY_LABELS[spec?.category ?? ""] ?? spec?.category;
@@ -172,6 +176,15 @@ export function LayerInfo({
           version={`${stack.weights?.saved ?? 0}|${version}`}
         />
       )}
+      {stack?.lm && isExperts && info?.out && !info.error && (
+        <RoutingPreview
+          docId={docId}
+          block={block}
+          node={node.id}
+          stack={stack}
+          version={`${stack.weights?.saved ?? 0}|${version}`}
+        />
+      )}
       {stack?.lm && node.op === "SelfAttention" && (
         <p className="info-note">
           Its attention weights stay inside this fused layer. To see them as a heatmap, set <code>attention</code> to{" "}
@@ -186,6 +199,13 @@ export function LayerInfo({
           {ex.helper.doc && <p>{ex.helper.doc}</p>}
           <CodeBlock code={ex.helper.source} />
         </details>
+      )}
+      {ex && isExperts && ex.block_params != null && ex.experts && ex.top_k && (
+        <p className="info-note">
+          {ex.experts} experts × {fullCount(ex.block_params)} parameters = {fullCount(ex.experts * ex.block_params)}.
+          Each token runs {ex.top_k} of them: {fullCount(ex.top_k * ex.block_params)} parameters per token. The
+          router's scores (the second input) pick which. Double-click to open the expert.
+        </p>
       )}
       {ex && isBlock && ex.block_params != null && (
         <p className="info-note">

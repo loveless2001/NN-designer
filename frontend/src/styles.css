@@ -1977,3 +1977,37 @@ pre.code {
   margin-right: 4px;
   color: var(--text);
 }
+
+/* routing map (mixture of experts) */
+.rt-chosen {
+  fill: none;
+  stroke: #0f172a;
+  stroke-width: 1.5;
+}
+.rt-even {
+  stroke: #64748b;
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.rt-axis {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.rt-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+}
+.rt-key-chosen {
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid #0f172a;
+  border-radius: 2px;
+}
+.rt-key-bar {
+  width: 6px;
+  height: 11px;
+  border-radius: 1px;
+  background: #1757ac;
+}

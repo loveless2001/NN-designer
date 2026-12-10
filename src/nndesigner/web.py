@@ -156,6 +156,12 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
                              str(body.get("prompt") or ""), int(body.get("max_tokens") or 48),
                              passes=body.get("passes") or None)
 
+    @route("/api/graphs/{doc_id}/routing", "POST")
+    def routing(params, body):
+        return lab.routing(params["doc_id"], body.get("node") or None, body.get("block") or None,
+                           str(body.get("prompt") or ""), int(body.get("max_tokens") or 48),
+                           passes=body.get("passes") or None)
+
     @route("/api/graphs/{doc_id}/stack")
     def stack(params, body):
         return lab.stack(params["doc_id"])

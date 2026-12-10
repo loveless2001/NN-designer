@@ -68,9 +68,9 @@ export function NodeInspector(p: NodeProps) {
         )}
       </dl>
 
-      {node.op === "Block" && (
+      {(node.op === "Block" || node.op === "Experts") && node.params.block != null && (
         <button className="btn wide" onClick={() => p.onOpenBlock(String(node.params.block))}>
-          Open block {String(node.params.block)} ↗
+          Open {node.op === "Experts" ? "the expert" : "block"} {String(node.params.block)} ↗
         </button>
       )}
 

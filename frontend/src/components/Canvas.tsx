@@ -137,7 +137,18 @@ export function Canvas(props: CanvasProps) {
           (dst.params.shared === true || Number(dst.params.repeat ?? 1) > 1) &&
           graph.edges.some((o) => o.dst === e.dst && o.port > 0);
         // Into a repeated block, the first input is the state each pass hands on; the rest are re-read every pass
-        const role = passes ? (e.port === 0 ? "carried" : "every pass") : multi ? `in ${e.port}` : null;
+        const role =
+          dst?.op === "Experts"
+            ? e.port === 0
+              ? "tokens"
+              : "router scores"
+            : passes
+              ? e.port === 0
+                ? "carried"
+                : "every pass"
+              : multi
+                ? `in ${e.port}`
+                : null;
         const color = CATEGORY_COLORS[specs[opOf(e.src)]?.category ?? "shape"];
         const label = shape && role ? `${role} · ${shape}` : shape;
         const shift = label ? labelShift(pos, e.src, e.dst, label) : 0;
@@ -276,7 +287,8 @@ export function Canvas(props: CanvasProps) {
       }}
       onNodeDoubleClick={(_, n) => {
         setInfoId(null);
-        if (n.type === "layer" && n.data.node.op === "Block") props.onOpenBlock(String(n.data.node.params.block));
+        if (n.type === "layer" && (n.data.node.op === "Block" || n.data.node.op === "Experts") && n.data.node.params.block)
+          props.onOpenBlock(String(n.data.node.params.block));
       }}
       onNodeDragStop={() => {
         dragEnded.current = Date.now();

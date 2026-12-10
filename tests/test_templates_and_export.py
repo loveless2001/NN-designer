@@ -14,6 +14,7 @@ KNOWN_COUNTS = [
     ("gpt", "gpt2", 124_439_808),
     ("gpt", "gpt2-medium", 354_823_168),
     ("llama", "llama-3.2-1b", 1_235_814_400),
+    ("moe", "mixtral-8x7b", 46_702_792_704),
 ]
 
 
@@ -25,7 +26,7 @@ def test_templates_match_published_parameter_counts(template, preset, count):
 
 
 SMALL = [("mlp", None), ("lenet5", None), ("cnn", None), ("resnet", "cifar-mini"), ("gpt", None), ("llama", None),
-         ("looped", None)]
+         ("looped", None), ("moe", None)]
 
 
 @pytest.mark.parametrize("template,preset", SMALL)
@@ -73,6 +74,25 @@ def test_looped_template_shares_its_core_and_exports_a_pass_count(injection):
         assert torch.allclose(model(*xs), exported(*xs), atol=1e-5)
     with pytest.raises(TemplateError, match="injection"):
         build_template("looped", {"injection": "mul"})
+
+
+@pytest.mark.parametrize("options", [{"shared_expert": True}, {"top_k": 1, "normalize": False, "balance": 0.0}])
+def test_moe_variants_export_the_same_function(options):
+    torch.manual_seed(0)
+    g = build_template("moe", options)
+    inf = infer(g)
+    assert inf.ok, inf.errors
+    per_layer = inf.nodes["layers"].inner.nodes["mlp"].n_params
+    expert = infer(build_template("llama", {"d_ff": 192})).nodes["layers"].inner.nodes["mlp"].n_params
+    assert per_layer == expert * (8 + options.get("shared_expert", 0)) + 128 * 8  # experts + router
+    model = GraphModule(g, inf).eval()
+    ns: dict = {}
+    exec(compile(generate_code(g, inf), "<export>", "exec"), ns)
+    exported = ns[_camel(g.name)]()
+    exported.load_state_dict(model.state_dict())
+    xs = example_inputs(g, inf)
+    with torch.no_grad():
+        assert torch.allclose(model(*xs), exported.eval()(*xs), atol=1e-5)
 
 
 def test_template_option_errors():

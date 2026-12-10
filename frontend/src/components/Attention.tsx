@@ -19,8 +19,8 @@ export type AttentionResult = {
 };
 
 // One hue, light -> dark (the reference palette's blue ramp); near-zero recedes toward the surface.
-const RAMP = ["#f3f8fe", "#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"];
-function rampColor(v: number): string {
+export const RAMP = ["#f3f8fe", "#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"];
+export function rampColor(v: number): string {
   const x = Math.max(0, Math.min(1, v)) * (RAMP.length - 1);
   const i = Math.min(RAMP.length - 2, Math.floor(x));
   const t = x - i;
@@ -28,7 +28,7 @@ function rampColor(v: number): string {
   const b = RAMP[i + 1].match(/\w\w/g)!.map((h) => parseInt(h, 16));
   return `rgb(${a.map((c, k) => Math.round(c + (b[k] - c) * t)).join(",")})`;
 }
-const pct = (v: number) => (v >= 0.995 ? "100%" : v < 0.001 ? "<0.1%" : `${(v * 100).toFixed(v < 0.1 ? 1 : 0)}%`);
+export const pct = (v: number) => (v >= 0.995 ? "100%" : v < 0.001 ? "<0.1%" : `${(v * 100).toFixed(v < 0.1 ? 1 : 0)}%`);
 
 /** A sensible prompt to look at: a little of the training text, then the dataset's prompt. */
 export function defaultAttentionPrompt(stack: StackInfo | null | undefined): string {
@@ -42,7 +42,7 @@ export function defaultAttentionPrompt(stack: StackInfo | null | undefined): str
 }
 
 /** The element's inner width, kept current as it resizes. */
-function useWidth<T extends HTMLElement>(fallback: number) {
+export function useWidth<T extends HTMLElement>(fallback: number) {
   const ref = useRef<T>(null);
   const [width, setWidth] = useState(fallback);
   useEffect(() => {
@@ -205,7 +205,7 @@ export function HeatLegend({ causal }: { causal: boolean }) {
   );
 }
 
-function Chips({
+export function Chips({
   n,
   value,
   onChange,

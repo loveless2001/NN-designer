@@ -592,6 +592,19 @@ _op(OpSpec("Block", "structure",
             Param("shared", "bool", False, "loop one set of weights (the pass count can change when generating) "
                                           "instead of stacking copies that each have their own")],
            (1, None), "block"))
+_op(OpSpec("Experts", "structure",
+           "Mixture of experts: copies of a block, each with its own weights. A router scores the experts for "
+           "every token; each token runs only its top_k experts, and their outputs are summed, weighted by the "
+           "router's probabilities. Inputs: the tokens [..., d] and the router's scores [..., num_experts].",
+           [Param("block", "name", REQUIRED, "the block each expert is a copy of"),
+            Param("num_experts", "int", 8, "number of experts, each with its own weights", min=2),
+            Param("top_k", "int", 2, "experts each token is sent to", min=1),
+            Param("normalize", "bool", True, "rescale the chosen experts' probabilities to sum to 1 (Mixtral); "
+                                             "off keeps the router's own probabilities (Switch, DeepSeek)"),
+            Param("balance", "float", 0.01, "weight of the load-balancing loss added while training (0 = off); "
+                                            "without it the router tends to send most tokens to a few experts",
+                  min=0)],
+           (2, 2), "experts"))
 
 CATEGORY_ORDER = ["io", "linear", "conv", "pool", "norm", "activation", "regularization",
                   "embedding", "attention", "merge", "shape", "structure"]

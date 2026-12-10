@@ -560,6 +560,7 @@ class Lab:
         import torch.nn.functional as F
 
         from .compile import GraphModule
+        from .helpers import balance_loss
 
         cfg = run.config
         run.status = "preparing"
@@ -687,11 +688,12 @@ class Lab:
             for group in opt.param_groups:
                 group["lr"] = lr_at(step)
             loss = loss_of(*batch(train_ids))
+            balance = balance_loss(model)  # mixture-of-experts layers: keep every expert in use
             if not math.isfinite(loss.item()):
                 raise LabError(f"the loss became {loss.item()} at step {step}: lower the learning rate "
                                "(or turn on grad_clip)")
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            (loss + balance).backward()
             if cfg["grad_clip"]:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
             opt.step()
@@ -887,6 +889,86 @@ class Lab:
                 "calls": out_calls, "n_heads": len(out_calls[0]["heads"]), "causal": causal,
                 "trained": meta is not None, "note": note, "weights": _weights_summary(meta)}
 
+    # ----- looking inside: which experts each token goes to ---------------
+    def routing(self, doc_id: str | None, node: str | None = None, block: str | None = None, prompt: str = "",
+                max_tokens: int = 48, passes: dict[str, int] | None = None) -> dict:
+        """Run ``prompt`` through the model and return, for every call of the
+        Experts layer ``node`` (each layer), the router's probabilities per
+        token, the experts each token was sent to with their weights, and
+        each expert's share of the tokens. Without a node, the first Experts
+        layer in the model."""
+        import torch
+
+        from . import service
+        from .compile import GraphModule, loop_passes
+
+        doc = self.ws.get(doc_id)
+        if not doc.editable:
+            raise LabError(f"{doc.id!r} is a read-only structure view")
+        if node is None:
+            found = find_experts(doc.graph, doc.inference)
+            if not found:
+                raise LabError("this graph has no Experts layer (mixture of experts) to show")
+            block, node = found[0]
+        tok, lm = self.tokenizer(doc)
+        try:
+            graph, inf = service.graph_at(doc, block)
+        except EditError as e:
+            raise LabError(str(e)) from None
+        if node not in graph.nodes or graph.nodes[node].op != "Experts":
+            raise LabError(f"no Experts layer {node!r}" + (f" in block {block!r}" if block else ""))
+        if inf.nodes[node].out is None:
+            raise LabError(f"{node!r} does not run yet: {inf.nodes[node].error or 'an earlier layer has a problem'}")
+        if not 1 <= max_tokens <= 128:
+            raise LabError("max_tokens must be between 1 and 128")
+        ids = tok.encode(prompt) if prompt else []
+        if not ids:
+            raise LabError("give a prompt of at least one token")
+        limit = min(max_tokens, lm.max_len or max_tokens)
+        cut = len(ids) - limit
+        ids = ids[:limit]
+        loops, passes = _passes_for(doc, passes)
+        with self.ws.lock:
+            model, meta, note = self._model_for(doc, tok.checkpoint_config())
+
+        me = threading.get_ident()
+        calls: list[tuple[str, Any]] = []
+        hooks = []
+        for path, mod in model.named_modules():
+            if isinstance(mod, GraphModule) and mod._block == (block or None) and node in mod._modules:
+                def keep(_m, args, _o, path=path):
+                    if threading.get_ident() == me:  # not a generation running at the same time
+                        calls.append((path, args[1].detach()))
+                hooks.append(mod._modules[node].register_forward_hook(keep))
+        try:
+            with torch.no_grad(), loop_passes(passes):
+                model(torch.tensor([ids], dtype=torch.long))
+        finally:
+            for h in hooks:
+                h.remove()
+        if not calls:
+            raise LabError(f"{node!r} did not run for this input")
+
+        p = inf.nodes[node].params
+        n, k = p["num_experts"], p["top_k"]
+        pieces = [tok.piece(i) for i in ids]
+        out_calls = []
+        for (path, logits), label in zip(calls, _call_labels([c[0] for c in calls])):
+            probs = logits.reshape(-1, n).float().softmax(dim=-1)  # [tokens, experts]
+            weight, chosen = probs.topk(k, dim=-1)
+            if p["normalize"]:
+                weight = weight / weight.sum(dim=-1, keepdim=True)
+            load = torch.bincount(chosen.flatten(), minlength=n).float() / chosen.numel()
+            r4 = lambda t: (torch.round(t.double() * 10000) / 10000).tolist()  # noqa: E731
+            out_calls.append({"path": path, "label": label, "probs": r4(probs), "chosen": chosen.tolist(),
+                              "weights": r4(weight), "load": r4(load), "summary": _load_summary(load.tolist())})
+        if cut > 0:
+            note = (note + "; " if note else "") + f"showing the first {limit} tokens ({cut} more not shown)"
+        return {"node": node, "block": block, "tokens": [{"id": i, "text": s} for i, s in zip(ids, pieces)],
+                "passes": {lp["id"]: passes.get(lp["id"], lp["passes"]) for lp in loops},
+                "calls": out_calls, "n_experts": n, "top_k": k, "normalize": p["normalize"],
+                "trained": meta is not None, "note": note, "weights": _weights_summary(meta)}
+
     # ----- one view of the whole stack -------------------------------------
     def stack(self, doc_id: str | None) -> dict:
         """Everything around the graph: is it a language model, its tokenizer,
@@ -1020,6 +1102,31 @@ def _passes_for(doc: Document, passes: dict | None) -> tuple[list[dict], dict[st
             raise LabError(f"passes for {key!r} must be a whole number from 1 to {MAX_PASSES}")
         out[key] = n
     return loops, out
+
+
+def find_experts(graph: Graph, inference: Inference) -> list[tuple[str | None, str]]:
+    """(block, node) of every Experts layer."""
+    from .summary import _block_calls
+    calls: dict = {}
+    _block_calls(inference, graph, graph, calls)
+    return [(block, nid) for block, g in [(None, graph)] + [(b, graph.blocks[b]) for b in calls]
+            for nid, node in g.nodes.items() if node.op == "Experts"]
+
+
+def _load_summary(load: list[float]) -> str:
+    """How evenly the tokens spread over the experts, in words."""
+    n = len(load)
+    idle = [str(e + 1) for e, x in enumerate(load) if x == 0]
+    top = max(range(n), key=lambda e: load[e])
+    if load[top] >= 2.5 / n and load[top] >= 0.3:
+        text = f"expert {top + 1} takes {load[top]:.0%} of the choices"
+    elif max(load) - min(load) <= 0.5 / n:
+        text = "tokens spread evenly over the experts"
+    else:
+        text = f"busiest: expert {top + 1} with {load[top]:.0%} of the choices"
+    if idle:
+        text += f"; expert{'s' if len(idle) > 1 else ''} {', '.join(idle)} got no tokens"
+    return text
 
 
 def find_attention(graph: Graph, inference: Inference) -> list[tuple[str | None, str]]:

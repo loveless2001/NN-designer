@@ -16,7 +16,10 @@ function LayerNodeView({ data, selected }: NodeProps<LayerNodeType>) {
   const { node, info, spec, isOutput, flash } = data;
   const color = CATEGORY_COLORS[spec?.category ?? "shape"] ?? "#64748b";
   const isInput = node.op === "Input";
-  const isBlock = node.op === "Block";
+  const isExperts = node.op === "Experts";
+  const isBlock = node.op === "Block" || isExperts;
+  const experts = Number(node.params.num_experts ?? 8);
+  const topK = Number(node.params.top_k ?? 2);
   const repeat = Number(node.params.repeat ?? 1);
   const looped = isBlock && node.params.shared === true;
   const classes = ["layer", selected && "selected", info?.error && "has-error", flash && "flash", isBlock && "is-block", looped && "is-loop"]
@@ -48,7 +51,11 @@ function LayerNodeView({ data, selected }: NodeProps<LayerNodeType>) {
           {info.error}
         </div>
       )}
-      {looped ? (
+      {isExperts ? (
+        <div className="repeat-badge" title={`${experts} experts, each with its own weights; each token runs ${topK}`}>
+          {topK} of {experts}
+        </div>
+      ) : looped ? (
         <div className="repeat-badge loop" title={`one set of weights, run ${repeat} times`}>
           ↻ {repeat}
         </div>

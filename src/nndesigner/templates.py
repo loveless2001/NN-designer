@@ -258,15 +258,22 @@ def _gpt(o: dict) -> Graph:
     return g
 
 
-def _llama_blocks(g: Graph, o: dict) -> None:
-    """The MLP and DecoderLayer blocks of a Llama-style model."""
-    d = o["d_model"]
-    _, m = _block(g, "MLP")
+def _swiglu(g: Graph, name: str, o: dict) -> None:
+    """A gated MLP block (SwiGLU with SiLU): down(act(gate(x)) * up(x))."""
+    _, m = _block(g, name)
     m("gate_proj", "Linear", "x", out_features=o["d_ff"], bias=o["mlp_bias"])
     m("up_proj", "Linear", "x", out_features=o["d_ff"], bias=o["mlp_bias"])
     m("act", o["activation"], "gate_proj")
     m("gate", "Multiply", "act", "up_proj")
-    m("down_proj", "Linear", "gate", out_features=d, bias=o["mlp_bias"])
+    m("down_proj", "Linear", "gate", out_features=o["d_model"], bias=o["mlp_bias"])
+
+
+def _llama_blocks(g: Graph, o: dict, mlp: str | None = None) -> None:
+    """The DecoderLayer block of a Llama-style model. Its MLP calls the block
+    named ``mlp``; by default a SwiGLU block named MLP, built here."""
+    if mlp is None:
+        mlp = "MLP"
+        _swiglu(g, mlp, o)
 
     _, k = _block(g, "DecoderLayer")
     k("input_layernorm", "RMSNorm", "x", eps=o["rms_eps"])
@@ -274,7 +281,7 @@ def _llama_blocks(g: Graph, o: dict) -> None:
                out_bias=o["out_bias"], dropout=0.0)
     k("res1", "Add", "x", "self_attn")
     k("post_attention_layernorm", "RMSNorm", "res1", eps=o["rms_eps"])
-    k("mlp", "Block", "post_attention_layernorm", block="MLP")
+    k("mlp", "Block", "post_attention_layernorm", block=mlp)
     k("res2", "Add", "res1", "mlp")
 
 
@@ -285,6 +292,31 @@ def _llama(o: dict) -> Graph:
     b("tokens", "Input", shape=["B", "T"], dtype="long")
     b("embed_tokens", "Embedding", "tokens", num_embeddings=v, embedding_dim=d)
     _llama_blocks(g, o)
+    b("layers", "Block", "embed_tokens", block="DecoderLayer", repeat=o["n_layers"])
+    b("norm", "RMSNorm", "layers", eps=o["rms_eps"])
+    b("lm_head", "Linear", "norm", out_features=v, bias=False,
+      tie_weight="embed_tokens" if o["tie_embeddings"] else None)
+    return g
+
+
+def _moe(o: dict) -> Graph:
+    """Llama layers whose MLP is a mixture of experts (Mixtral): a router
+    scores the experts for each token, the top_k run, and an optional shared
+    expert runs for every token (DeepSeekMoE, Qwen2-MoE)."""
+    g = Graph("moe")
+    b = _B(g)
+    d, v = o["d_model"], o["vocab_size"]
+    b("tokens", "Input", shape=["B", "T"], dtype="long")
+    b("embed_tokens", "Embedding", "tokens", num_embeddings=v, embedding_dim=d)
+    _swiglu(g, "Expert", o)
+    _, m = _block(g, "SparseMoE")
+    m("gate", "Linear", "x", out_features=o["n_experts"], bias=False)  # the router
+    m("experts", "Experts", "x", "gate", block="Expert", num_experts=o["n_experts"], top_k=o["top_k"],
+      normalize=o["normalize"], balance=o["balance"])
+    if o["shared_expert"]:
+        m("shared_expert", "Block", "x", block="Expert")
+        m("combine", "Add", "experts", "shared_expert")
+    _llama_blocks(g, o, mlp="SparseMoE")
     b("layers", "Block", "embed_tokens", block="DecoderLayer", repeat=o["n_layers"])
     b("norm", "RMSNorm", "layers", eps=o["rms_eps"])
     b("lm_head", "Linear", "norm", out_features=v, bias=False,
@@ -435,6 +467,40 @@ TEMPLATES: dict[str, Template] = {t.id: t for t in [
                           "n_kv_heads": 8, "d_ff": 8192, "rope_theta": 500000.0, "tie_embeddings": True}},
     ),
     Template(
+        "moe", "Mixture-of-experts transformer", "language modeling",
+        "Llama layers whose MLP is replaced by experts: a router scores the experts for every token and "
+        "only the top_k run, so the model holds many more parameters than each token uses. Mixtral-style; "
+        "a shared expert that every token runs can be added (DeepSeekMoE, Qwen2-MoE).",
+        {"vocab_size": 256, "context": 256, "d_model": 128, "n_layers": 4, "n_heads": 4, "n_kv_heads": 2,
+         "head_dim": None, "d_ff": 192, "n_experts": 8, "top_k": 2, "shared_expert": False, "normalize": True,
+         "balance": 0.01, "activation": "SiLU", "rms_eps": 1e-5, "rope_theta": 10000.0, "tie_embeddings": True,
+         "qkv_bias": False, "out_bias": False, "mlp_bias": False, "attention": "explicit"},
+        {"vocab_size": "number of tokens", "context": "longest sequence (informational; RoPE has no table)",
+         "d_model": "width of the residual stream", "n_layers": "number of decoder layers",
+         "n_heads": "query heads", "n_kv_heads": "key/value heads (< n_heads = grouped-query attention)",
+         "head_dim": "per-head width (default d_model / n_heads)", "d_ff": "hidden width of each expert",
+         "n_experts": "experts per layer", "top_k": "experts each token runs",
+         "shared_expert": "add an expert every token runs, next to the routed ones",
+         "normalize": "rescale the chosen experts' weights to sum to 1 (Mixtral)",
+         "balance": "weight of the load-balancing loss while training (0 = off)",
+         "activation": "expert gate activation (SiLU = SwiGLU)", "rms_eps": "RMSNorm epsilon",
+         "rope_theta": "RoPE base frequency", "tie_embeddings": "share the token embedding with the output layer",
+         "qkv_bias": "biases on q/k/v projections", "out_bias": "bias on the attention output",
+         "mlp_bias": "biases in the experts", "attention": _ATTENTION_DOC},
+        _moe,
+        [_paper("Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer "
+                "(Shazeer et al., 2017)", "https://arxiv.org/abs/1701.06538"),
+         _paper("Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity "
+                "(Fedus, Zoph & Shazeer, 2021)", "https://arxiv.org/abs/2101.03961"),
+         _paper("Mixtral of Experts (Jiang et al., 2024)", "https://arxiv.org/abs/2401.04088"),
+         _paper("DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models "
+                "(Dai et al., 2024)", "https://arxiv.org/abs/2401.06066")],
+        {"tiny": {},
+         "mixtral-8x7b": {"vocab_size": 32000, "context": 32768, "d_model": 4096, "n_layers": 32, "n_heads": 32,
+                          "n_kv_heads": 8, "d_ff": 14336, "n_experts": 8, "top_k": 2, "rope_theta": 1000000.0,
+                          "tie_embeddings": False, "balance": 0.02}},
+    ),
+    Template(
         "looped", "Looped transformer (recurrent depth)", "language modeling, test-time compute",
         "One block of layers run again and again with the same weights, so depth costs no extra parameters. "
         "A prelude reads the tokens, the core loops (seeing the prelude's output on every pass), a coda "
@@ -470,6 +536,8 @@ FEATURED_HUB_MODELS = [
     {"repo": "openai-community/gpt2", "note": "GPT-2 small (124M), maps to the gpt template"},
     {"repo": "HuggingFaceTB/SmolLM2-135M", "note": "small Llama-architecture model, maps to the llama template"},
     {"repo": "Qwen/Qwen2.5-0.5B", "note": "Qwen2 architecture, maps to the llama template"},
+    {"repo": "mistralai/Mixtral-8x7B-v0.1", "note": "mixture of experts (46.7B), maps to the moe template; "
+                                                    "resize it before running"},
     {"repo": "meta-llama/Llama-3.2-1B", "note": "gated: accept the license on the Hub and set HF_TOKEN first"},
     {"repo": "google-bert/bert-base-uncased", "note": "encoder; imports as a read-only structure view for now"},
 ]

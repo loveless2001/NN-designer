@@ -110,6 +110,14 @@ class _Emitter:
                         fwd.append(f"{target} = {args[0]}")
                     fwd.append(f"for block in self.{nid}:")
                     fwd.append(f"    {target} = block({target}{extra})")
+            elif kind == "experts":
+                cls = self.block_class(info.params["block"], info.inner)
+                self.helpers_used.add("Experts")
+                init.append(f"self.{nid} = Experts([{cls}() for _ in range({info.params['num_experts']})]"
+                            f"{experts_options(info.params)})")
+                if info.params["balance"]:
+                    init.append(f"# while training, add self.{nid}.aux_loss to the loss (keeps every expert in use)")
+                fwd.append(f"{target} = self.{nid}({', '.join(args)})")
             elif kind == "add":
                 fwd.append(f"{target} = {' + '.join(args)}")
             elif kind == "mul":
@@ -135,6 +143,16 @@ class _Emitter:
         lines += ["", f"    def forward(self, {', '.join(ins)}):"]
         lines += [f"        {line}" for line in fwd]
         return "\n".join(lines)
+
+
+def experts_options(p: dict) -> str:
+    """The keyword arguments an Experts layer needs beyond its experts."""
+    out = f", top_k={p['top_k']}"
+    if not p["normalize"]:
+        out += ", normalize=False"
+    if p["balance"]:
+        out += f", balance={p['balance']}"
+    return out
 
 
 def _free_name(name: str, graph: Graph) -> str:

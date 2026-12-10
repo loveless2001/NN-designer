@@ -115,6 +115,14 @@ with a reason. Opening a design file never runs code from it.
   any other input is fed in again on every pass (input injection), and its
   edge is labeled "every pass". The graph itself never has a cycle: a loop is
   a block called several times.
+- **Experts** (mixture of experts): an `Experts` layer holds copies of a block,
+  each with its own weights, and takes the tokens plus a router's scores (a
+  `Linear` with one output per expert). Each token runs only its `top_k`
+  experts, and their outputs are added, weighted by the router. The badge
+  reads "2 of 8"; double-click opens the expert. An expert must treat each
+  token on its own (it sees only the tokens routed to it), so layers that look
+  across tokens are refused inside one. While training, a load-balancing loss
+  (`balance`) keeps the router from sending everything to a few experts.
 - **Agent edits** arrive live: the agent's changes glow, a note says what it
   did, and the activity panel marks each change as yours or the agent's.
   "Follow agent" switches to graphs the agent creates or opens.
@@ -191,6 +199,12 @@ line break, and at the `=` heads of the last layer look back at the digits
 being added. In a looped model the heatmap has one grid per pass ("core,
 pass 3"), and the same slider changes how many passes it shows.
 
+Click an `Experts` layer to see its routing for a prompt: a grid of tokens by
+experts, shaded by the router's probability, with the experts each token was
+sent to outlined, and bars on top for each expert's share of the tokens. It
+names the busiest expert and any expert that got no tokens, the sign of a
+router that has collapsed.
+
 ## MCP tools
 
 | Tool | What it does |
@@ -210,6 +224,7 @@ pass 3"), and the same slider changes how many passes it shows.
 | `train` | Start, check or stop training; can wait for it and report loss, speed and a sample |
 | `generate` | Sample text, with each token's probability and the alternatives it beat; `passes` runs loops more or fewer times |
 | `attention` | Run a prompt and report where each layer's heads look (per pass of a loop), and what each head tends to do |
+| `routing` | Run a prompt through a mixture of experts and report each expert's share of the tokens and where each token went |
 
 Edits are atomic (a failed edit changes nothing) and recorded with their
 author, so the canvas can show which changes the agent made. Unknown or
@@ -241,6 +256,7 @@ g.train(dataset="addition", steps=500)     # prints progress; Ctrl-C stops it
 print(g.generate("37+45=", 4, temperature=0))
 att = g.attention("37+45=")["weights"]     # tensor [layers, heads, query, key]
 g.generate("37+45=", 4, passes={"core": 8})   # a looped model, run 8 times per token
+g.routing("37+45=")["probs"]               # a mixture of experts: tensor [layers, tokens, experts]
 model = g.module()                         # the trained model, to use in your own code
 g.show()                                   # switch the canvas to this graph
 ```
@@ -252,8 +268,16 @@ change between versions.
 
 `mlp`, `lenet5`, `cnn` (VGG-style), `resnet` (presets resnet18, resnet34,
 cifar-mini), `gpt` (presets tiny-char, gpt2, gpt2-medium), `llama`
-(presets tiny, llama-3.2-1b) and `looped`. Each links its source papers, and
-the tests check them against published parameter counts.
+(presets tiny, llama-3.2-1b), `moe` (presets tiny, mixtral-8x7b) and `looped`.
+Each links its source papers, and the tests check them against published
+parameter counts.
+
+`moe` is a Llama model whose MLP is a mixture of experts, as in Mixtral: a
+router picks `top_k` of `n_experts` SwiGLU experts for every token, and
+`shared_expert` adds one that every token runs (DeepSeekMoE, Qwen2-MoE). Its
+tiny default holds 2.6M parameters, of which each token uses about 0.8M. The
+`mixtral-8x7b` preset has Mixtral's published 46,702,792,704, and Mixtral
+checkpoints on the Hub import to this template.
 
 `looped` is a recurrent-depth transformer built from Llama layers: a prelude
 reads the tokens, one shared core block loops `passes` times while seeing the
@@ -267,7 +291,7 @@ writes the prediction. Its exported code is one module in a `for` loop, with
 `config.json` and the safetensors headers (tensor names and shapes via HTTP
 range requests). It does not download any weights.
 
-- Llama, Mistral, Qwen2 and GPT-2 checkpoints become editable graphs, and the
+- Llama, Mistral, Mixtral, Qwen2 and GPT-2 checkpoints become editable graphs, and the
   graph's parameter count is checked against the checkpoint. SmolLM2-135M,
   GPT-2, Qwen2.5-0.5B and Llama-3.2-1B all match exactly.
 - Other architectures become a read-only module tree built from tensor names,

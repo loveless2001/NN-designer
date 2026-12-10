@@ -113,6 +113,85 @@ def test_repeated_block_must_keep_shape():
     assert "a looped block must keep" in infer(g).errors[0]
 
 
+def _moe(**params):
+    """x -> router -> Experts over a small 2-layer MLP expert."""
+    g = chain(("x", "Input", {"shape": ["B", "T", 8]}))
+    e = Graph("Expert")
+    e.add_node(Node("x", "Input", {"index": 0}))
+    e.add_node(Node("up", "Linear", {"out_features": 16}))
+    e.connect("x", "up")
+    e.add_node(Node("act", "GELU"))
+    e.connect("up", "act")
+    e.add_node(Node("down", "Linear", {"out_features": 8}))
+    e.connect("act", "down")
+    g.blocks["Expert"] = e
+    g.add_node(Node("gate", "Linear", {"out_features": params.pop("router", 4), "bias": False}))
+    g.connect("x", "gate")
+    g.add_node(Node("experts", "Experts", {"block": "Expert", "num_experts": 4, "top_k": 2, **params}))
+    g.connect("x", "experts", 0)
+    g.connect("gate", "experts", 1)
+    return g
+
+
+def test_experts_route_each_token_to_its_top_k():
+    import torch
+
+    from nndesigner.compile import GraphModule
+    from nndesigner.helpers import balance_loss
+    inf = infer(_moe())
+    assert inf.ok, inf.errors
+    info = inf.nodes["experts"]
+    assert info.out.shape == ("B", "T", 8) and info.n_params == 4 * (8 * 16 + 16 + 16 * 8 + 8)
+    assert info.inner.nodes["up"].out.shape == ("tokens", 16)  # an expert sees just its tokens
+
+    torch.manual_seed(0)
+    m = GraphModule(_moe(), inf)
+    x = torch.randn(2, 5, 8)
+    with torch.no_grad():
+        y = m(x).reshape(-1, 8)
+        probs = m.gate(x).reshape(-1, 4).softmax(-1)
+        w, idx = probs.topk(2)
+        w = w / w.sum(-1, keepdim=True)
+        flat = x.reshape(-1, 8)
+        dense = torch.stack([sum(w[t, j] * m.experts[int(idx[t, j])](flat[t:t + 1])[0] for j in range(2))
+                             for t in range(10)])
+    assert torch.allclose(y, dense, atol=1e-6)
+
+    m.train()
+    out = m(x)
+    loss = balance_loss(m)
+    assert 0.0099 < loss.item() < 0.04  # 0.01 x (1 when the load is perfectly even)
+    (out.sum() + loss).backward()
+    assert m.gate.weight.grad.abs().sum() > 0  # the router learns through the weights
+    assert balance_loss(m) == 0.0  # read once, then cleared
+
+
+@pytest.mark.parametrize("params,message", [
+    ({"router": 5}, "router gives 5 scores per token but there are 4 experts"),
+    ({"top_k": 5}, "top_k 5 is more than the 4 experts"),
+    ({"top_k": 1}, "the router never learns"),
+])
+def test_experts_errors(params, message):
+    assert message in infer(_moe(**params)).errors[0]
+
+
+@pytest.mark.parametrize("op,params,why", [
+    ("Softmax", {"dim": 0}, "works along dim 0, across tokens"),
+    ("BatchNorm", {}, "BatchNorm) is not a per-token layer"),
+    ("Softmax", {"dim": -1}, None),
+])
+def test_an_expert_must_work_token_by_token(op, params, why):
+    g = _moe()
+    e = g.blocks["Expert"]
+    e.add_node(Node("extra", op, params))
+    e.connect("down", "extra")
+    inf = infer(g)
+    if why is None:
+        assert inf.ok, inf.errors
+    else:
+        assert "must work on each token by itself" in inf.errors[0] and why in inf.errors[0]
+
+
 def _injecting_block(g):
     """Step(x, e) = tanh(Linear(x + e)): a state plus an input fed in on every pass."""
     b = Graph("Step")

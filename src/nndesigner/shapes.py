@@ -81,6 +81,8 @@ def infer(graph: Graph, root: Graph | None = None, input_specs: list[TensorSpec]
                 info.out = _input_spec(info, input_specs)
             elif spec.kind == "block":
                 _infer_block(info, root, _stack)
+            elif spec.kind == "experts":
+                _infer_experts(info, root, _stack)
             else:
                 r = spec.infer(info.params, info.inputs)
                 info.out, info.n_params, info.module = r.out, r.params, r.module
@@ -123,8 +125,8 @@ def _input_spec(info: NodeInfo, input_specs: list[TensorSpec] | None) -> TensorS
     return TensorSpec(info.params["shape"], info.params["dtype"])
 
 
-def _infer_block(info: NodeInfo, root: Graph, stack: tuple[str, ...]) -> None:
-    name = info.params["block"]
+def _block_inputs(name: str, root: Graph, stack: tuple[str, ...]) -> int:
+    """Check a block can be called here; returns how many inputs it takes."""
     bdef = root.blocks.get(name)
     if bdef is None:
         known = ", ".join(root.blocks) or "none yet"
@@ -138,16 +140,27 @@ def _infer_block(info: NodeInfo, root: Graph, stack: tuple[str, ...]) -> None:
     )
     if indexes != list(range(len(indexes))):
         raise ShapeError(f"block {name!r} inputs must have index 0..{len(indexes) - 1}, found {indexes}")
-    if len(info.inputs) != len(indexes):
-        raise ShapeError(f"block {name!r} takes {len(indexes)} input(s), {len(info.inputs)} connected")
-    inner = infer(bdef, root, info.inputs, stack + (name,))
+    return len(indexes)
+
+
+def _call_block(info: NodeInfo, name: str, root: Graph, stack: tuple[str, ...], inputs: list[TensorSpec]):
+    """Infer a block's inside for these inputs; returns its output."""
+    inner = infer(root.blocks[name], root, inputs, stack + (name,))
     info.inner = inner  # kept even when it fails, so the block's own view can show where
     if inner.errors:
         more = f" (and {len(inner.errors) - 1} more)" if len(inner.errors) > 1 else ""
         raise ShapeError(f"inside block {name!r}: {inner.errors[0]}{more}")
     if len(inner.outputs) != 1:
         raise ShapeError(f"block {name!r} must have exactly one output, found {inner.outputs or 'none'}")
-    out = inner.nodes[inner.outputs[0]].out
+    return inner, inner.nodes[inner.outputs[0]].out
+
+
+def _infer_block(info: NodeInfo, root: Graph, stack: tuple[str, ...]) -> None:
+    name = info.params["block"]
+    n_in = _block_inputs(name, root, stack)
+    if len(info.inputs) != n_in:
+        raise ShapeError(f"block {name!r} takes {n_in} input(s), {len(info.inputs)} connected")
+    inner, out = _call_block(info, name, root, stack, info.inputs)
     repeat, shared = info.params["repeat"], info.params["shared"]
     if (repeat > 1 or shared) and out != info.inputs[0]:
         # each pass's output is the next pass's first input
@@ -156,6 +169,67 @@ def _infer_block(info: NodeInfo, root: Graph, stack: tuple[str, ...]) -> None:
                          f"{info.inputs[0]} to {out}")
     copies = 1 if shared else repeat  # a loop runs one set of weights again and again
     info.out, info.n_params, info.inner = out, inner.total_params * copies, inner
+
+
+TOKENS = "tokens"  # an expert sees a list of tokens: the ones routed to it
+# Layers that treat every token on its own, so running them on just the tokens
+# routed to an expert gives each token what it would get in a full batch.
+PER_TOKEN = {"Input", "Output", "Linear", "ReLU", "LeakyReLU", "GELU", "SiLU", "Tanh", "Sigmoid", "Dropout",
+             "LayerNorm", "RMSNorm", "Add", "Multiply"}
+
+
+def _mixes_tokens(name: str, root: Graph, seen: tuple[str, ...] = ()) -> str | None:
+    """Why block ``name`` cannot be an expert (a layer that looks across
+    tokens), or None."""
+    for nid, node in root.blocks[name].nodes.items():
+        where = f"{nid} ({node.op})" + (f" in {name}" if seen else "")
+        if node.op in ("Block", "Experts"):
+            inner = node.params.get("block")
+            if inner in root.blocks and inner not in seen + (name,):
+                why = _mixes_tokens(inner, root, seen + (name,))
+                if why:
+                    return why
+        elif node.op in ("Softmax", "Concat"):
+            try:
+                dim = validate_params(get_op(node.op), node.params)["dim"]
+            except ParamError:
+                continue  # reported where the layer itself is checked
+            if dim not in (-1, 1):  # an expert's tensors are [tokens, features]
+                return f"{where} works along dim {dim}, across tokens; use dim -1"
+        elif node.op not in PER_TOKEN:
+            return f"{where} is not a per-token layer"
+    return None
+
+
+def _infer_experts(info: NodeInfo, root: Graph, stack: tuple[str, ...]) -> None:
+    p = info.params
+    name, n, k = p["block"], p["num_experts"], p["top_k"]
+    x, scores = info.inputs
+    if x.dtype != "float" or scores.dtype != "float":
+        raise ShapeError("Experts takes the tokens' vectors and the router's scores, both float; "
+                         "token ids need an Embedding first")
+    if k > n:
+        raise ShapeError(f"top_k {k} is more than the {n} experts")
+    if k == 1 and p["normalize"]:
+        raise ShapeError("with top_k 1, normalize makes every chosen weight 1, so the router never learns; "
+                         "turn normalize off (as Switch Transformers do)")
+    if scores.shape[-1] != n:
+        raise ShapeError(f"the router gives {scores.shape[-1]} scores per token but there are {n} experts; "
+                         f"set the router's out_features to {n}")
+    if tuple(scores.shape[:-1]) != tuple(x.shape[:-1]):
+        raise ShapeError(f"the router's scores {scores} must have one row per token of {x}")
+    if _block_inputs(name, root, stack) != 1:
+        raise ShapeError(f"an expert takes one input (the token), but block {name!r} takes more")
+    why = _mixes_tokens(name, root)
+    if why:
+        raise ShapeError(f"an expert must work on each token by itself (it only sees the tokens routed to it): "
+                         f"{why}")
+    inner, out = _call_block(info, name, root, stack, [TensorSpec((TOKENS, x.shape[-1]), "float")])
+    if out.rank != 2 or out.shape[0] != TOKENS or not isinstance(out.shape[1], int):
+        raise ShapeError(f"an expert must work on each token by itself: {name!r} maps "
+                         f"[{TOKENS}, {x.shape[-1]}] to {out}")
+    info.out = TensorSpec(tuple(x.shape[:-1]) + (out.shape[-1],), "float")
+    info.n_params, info.inner = inner.total_params * n, inner
 
 
 def _tie(info: NodeInfo, nodes: dict[str, NodeInfo], graph: Graph) -> str | None:
