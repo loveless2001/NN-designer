@@ -14,6 +14,7 @@ vocabulary from a dataset; until then the dict has no ``chars``/``merges``.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from typing import Any
@@ -48,6 +49,9 @@ class Tokenizer:
 
     def to_dict(self) -> dict:
         return {"kind": self.kind}
+
+    def checkpoint_config(self) -> dict:
+        return self.to_dict()
 
     def describe(self) -> str:
         return f"{self.kind}, {self.vocab_size:,} tokens"
@@ -191,6 +195,7 @@ class HFTokenizer(Tokenizer):
     def __init__(self, repo: str, tok: Any):
         self.repo, self.tok = repo, tok
         self.vocab_size = tok.get_vocab_size()
+        self._digest = hashlib.sha256(tok.to_str().encode("utf-8")).hexdigest()
 
     def encode(self, text: str) -> list[int]:
         return self.tok.encode(text, add_special_tokens=False).ids
@@ -203,6 +208,9 @@ class HFTokenizer(Tokenizer):
 
     def to_dict(self) -> dict:
         return {"kind": "huggingface", "repo": self.repo}
+
+    def checkpoint_config(self) -> dict:
+        return {**self.to_dict(), "sha256": self._digest}
 
     def describe(self) -> str:
         return f"{self.repo} tokenizer, {self.vocab_size:,} tokens"
@@ -234,7 +242,9 @@ def load_hf(repo: str, token: str | None = None) -> HFTokenizer:
 
 
 def is_fitted(cfg: dict) -> bool:
-    return cfg.get("kind") in ("byte", "huggingface") or bool(cfg.get("chars") or cfg.get("merges"))
+    kind = cfg.get("kind")
+    return (kind in ("byte", "huggingface") or (kind == "char" and "chars" in cfg)
+            or (kind == "bpe" and "merges" in cfg))
 
 
 def from_config(cfg: Any) -> Tokenizer:
@@ -252,7 +262,7 @@ def from_config(cfg: Any) -> Tokenizer:
                              "(training does this automatically)")
     if kind == "char":
         chars = cfg["chars"]
-        if not isinstance(chars, str) or len(set(chars)) != len(chars) or len(chars) > MAX_CHARS:
+        if not isinstance(chars, str) or not chars or len(set(chars)) != len(chars) or len(chars) > MAX_CHARS:
             raise TokenizerError("the char tokenizer's character list is damaged")
         return CharTokenizer(chars)
     merges = cfg["merges"]

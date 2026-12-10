@@ -116,7 +116,7 @@ def test_train_save_weights_and_generate(tmp_path):
     assert last["loss"] < first["loss"] - 0.2 and run.samples  # below a uniform guess over 13 tokens
     meta = lab.weights_meta(doc)
     assert meta["steps"] == 60 and meta["dataset"] == "addition"
-    assert (tmp_path / "weights" / f"{doc}.pt").is_file()
+    assert (tmp_path / "weights" / f"{doc}.safetensors").is_file()
     assert {"training", "weights"} <= {e["type"] for e in events}
 
     out = lab.generate(doc, "37+45=", max_new_tokens=4, temperature=0, seed=1)
@@ -147,11 +147,11 @@ def test_weights_follow_their_graph(tmp_path):
     weights = tmp_path / "weights"
 
     ws.rename_document(doc, "Adder Two")
-    assert (weights / "adder-two.pt").is_file() and not (weights / "adder.pt").exists()
+    assert (weights / "adder-two.safetensors").is_file() and not (weights / "adder.safetensors").exists()
     copy = ws.duplicate_document("adder-two")
-    assert (weights / f"{copy.id}.pt").is_file() and (weights / "adder-two.pt").is_file()
+    assert (weights / f"{copy.id}.safetensors").is_file() and (weights / "adder-two.safetensors").is_file()
     trash = ws.delete_document("adder-two")
-    assert not (weights / "adder-two.pt").exists()
+    assert not (weights / "adder-two.safetensors").exists()
     ws.restore_from_trash(trash.name)
     assert lab.weights_meta("adder-two")["steps"] == 5
 

@@ -61,13 +61,14 @@ NNDesigner/
   history/<id>.json   undo/redo and change log, kept apart from the design
   trash/              deleted graphs (and their weights), restorable
   exports/            PyTorch files written by export_code
-  weights/<id>.pt     trained weights (a PyTorch state_dict) + <id>.json: steps, dataset, loss
+  weights/<id>.safetensors  trained tensors and metadata (steps, dataset, loss)
   data/<name>.txt     training text you added
 ```
 
 Weights follow their graph when it is renamed, duplicated, deleted or
-restored. They are loaded with `torch.load(weights_only=True)`, so a weights
-file cannot run code.
+restored. New checkpoints store tensors and metadata together in safetensors.
+Legacy `.pt` checkpoints require a patched PyTorch release (2.10–2.13 or
+2.15 and later). The next time weights are saved, the model uses safetensors.
 
 A design file is plain JSON (`"format": "nndesigner", "version": 1`) that you
 can commit next to your code or send to someone. Use the **⋯** menu next to the
@@ -131,8 +132,11 @@ Llama, Qwen2 and GPT-2 models. The canvas then draws the stack around it: a
   thread, on `auto` / `cpu` / `cuda` / `mps`. Built-in datasets are generated
   locally, nothing is downloaded: `addition` (`37+45=82`), `reverse`, `sort`
   and `sentences` (a small English grammar). **Add your own text** to train on
-  anything else. If you edit the graph after training, the layers that still
-  fit keep their weights and the changed ones start fresh.
+  anything else. Before training, the lab compares logits with and without
+  later tokens to check that the model predicts causally. Custom and edited
+  graphs train on the next token after each input sequence. After a graph
+  edit, compatible layers keep their weights. Changing the tokenizer starts
+  a new run from random weights.
 - **Generate.** The prompt is tokenized and the model runs on it. Softmax turns
   the last position's logits into probabilities and one token is sampled
   (temperature, top-k), then this repeats. Each output token shows how likely

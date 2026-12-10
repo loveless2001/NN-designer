@@ -229,6 +229,7 @@ export interface WeightsInfo {
   saved: number;
   history: TrainPoint[];
   matches_graph?: boolean;
+  matches_tokenizer?: boolean;
 }
 
 export interface TokenizerInfo {

@@ -115,14 +115,16 @@ export default function App() {
   }, [refreshState, openDoc, toast]);
 
   // The language-model stack around the open graph: tokenizer, training, weights.
+  const acceptStack = useCallback((s: StackInfo) => {
+    setStack((current) => (docRef.current?.id === s.doc ? s : current));
+  }, []);
   const refreshStack = useCallback(async (id: string) => {
     try {
-      const s = await api<StackInfo>(`/api/graphs/${id}/stack`);
-      setStack((cur) => (docRef.current?.id === id ? s : cur));
+      acceptStack(await api<StackInfo>(`/api/graphs/${id}/stack`));
     } catch {
       /* not fatal: the stack panels just stay hidden */
     }
-  }, []);
+  }, [acceptStack]);
   useEffect(() => {
     if (doc?.editable) refreshStack(doc.id);
     else setStack(null);
@@ -186,6 +188,7 @@ export default function App() {
           if (ev.type === "changed") refreshState();
           if (!cur || ev.doc !== cur.id) return;
           const next = await api<Doc>(`/api/graphs/${cur.id}`);
+          if (docRef.current?.id !== cur.id) return;
           if (ev.type === "changed" && ev.author === "agent") {
             const changed = changedNodes(viewGraph(cur, blockRef.current), viewGraph(next, blockRef.current));
             if (changed.size) {
@@ -194,7 +197,7 @@ export default function App() {
             }
             toast("agent", ev.summary ?? "changed the graph");
           }
-          setDoc(next);
+          setDoc((current) => (current?.id === next.id ? next : current));
         } catch {
           /* the next event will resync */
         }
@@ -262,10 +265,10 @@ export default function App() {
         title: "Cross-entropy · AdamW",
         sub: training
           ? `step ${fullCount(mine!.step)} / ${fullCount(mine!.steps)}${mine!.loss != null ? ` · loss ${mine!.loss.toFixed(2)}` : ""}`
-          : w
+          : w && w.matches_tokenizer !== false
             ? `${fullCount(w.steps)} steps on ${w.dataset} · loss ${(w.val_loss ?? w.loss).toFixed(2)}`
             : "untrained",
-        tone: training ? "busy" : w ? "ok" : undefined,
+        tone: training ? "busy" : w && w.matches_tokenizer !== false ? "ok" : undefined,
       },
     };
   }, [block, doc, stack, run]);
@@ -615,8 +618,11 @@ export default function App() {
                   run={run}
                   tab={stageTab}
                   onTab={(t) => setSelected(`@${t}`)}
-                  onStack={setStack}
-                  onDoc={(d) => (setDoc(d), refreshState().catch(() => undefined))}
+                  onStack={acceptStack}
+                  onDoc={(d) => {
+                    setDoc((current) => (current?.id === d.id ? d : current));
+                    refreshState().catch(() => undefined);
+                  }}
                   onRun={setRun}
                   onError={(m) => toast("error", m)}
                   onInfo={(m) => toast("ok", m)}

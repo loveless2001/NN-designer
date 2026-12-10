@@ -72,7 +72,7 @@ export function StackSummary({ stack, run, onOpen }: { stack: StackInfo; run: Ru
           <span>
             {runActive(run) && run!.doc === stack.doc
               ? `step ${run!.step}/${run!.steps}`
-              : w
+              : w && w.matches_tokenizer !== false
                 ? `${fullCount(w.steps)} steps on ${w.dataset}`
                 : "untrained"}
           </span>
@@ -376,7 +376,7 @@ function TrainPanel({ doc, stack, run, onStack, onRun, onError }: Parameters<typ
         ) : (
           <>
             <button className="btn primary" disabled={Boolean(stack.busy)} onClick={() => send(false)}>
-              ▶ {w ? "Continue training" : "Train"}
+              ▶ {w && w.matches_tokenizer !== false ? "Continue training" : "Train"}
             </button>
             {w && (
               <button className="btn" disabled={Boolean(stack.busy)} title="Move the saved weights to the trash and start from random ones" onClick={() => send(true)}>
@@ -403,7 +403,10 @@ function TrainPanel({ doc, stack, run, onStack, onRun, onError }: Parameters<typ
           <>
             Saved weights: <b>{fullCount(w.steps)} steps</b> on {w.dataset}
             {w.val_loss != null && <>, validation loss {w.val_loss.toFixed(3)}</>}.
-            {w.matches_graph === false && (
+            {w.matches_tokenizer === false && (
+              <div className="callout info">The tokenizer changed. Training starts from random weights.</div>
+            )}
+            {w.matches_tokenizer !== false && w.matches_graph === false && (
               <div className="callout info">The graph changed since: layers that changed start from random weights.</div>
             )}
           </>
@@ -683,6 +686,9 @@ function GeneratePanel({ doc, stack, onError }: Parameters<typeof StackPanel>[0]
         token is sampled, appended, and the model runs again.
       </p>
       {!w && <div className="callout info">Untrained: with random weights every token is about equally likely, so the text is noise. Train first.</div>}
+      {w?.matches_tokenizer === false && (
+        <div className="callout info">The tokenizer changed. Generation uses random weights until you train it.</div>
+      )}
       <label className="field">
         <span className="field-name">prompt</span>
         <textarea rows={2} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
