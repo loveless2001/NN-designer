@@ -35,6 +35,7 @@ class Inference:
     errors: list[str]
     warnings: list[str]
     total_params: int
+    softmax_output: str | None = None  # the warning when the model outputs probabilities (see _softmax_end)
 
     @property
     def ok(self) -> bool:
@@ -110,8 +111,41 @@ def infer(graph: Graph, root: Graph | None = None, input_specs: list[TensorSpec]
             what = "input is never used" if graph.nodes[n].op == "Input" else "does not reach any output"
             warnings.append(f"{n}: {what}")
 
+    softmax = None
+    if input_specs is None:  # the model itself, not a block inside it
+        for o in outputs:
+            found = _softmax_end(graph, nodes, o, root)
+            if found:
+                at, sid, blocks = found
+                what = f"the Softmax {sid} at the end of block {blocks[-1]}" if blocks else "this Softmax"
+                softmax = (f"{at}: {what} turns the model's output into probabilities, but the app applies "
+                           "softmax itself, in training's cross-entropy and when predicting; remove it so the "
+                           "model outputs raw scores (logits), or it trains poorly")
+                warnings.append(softmax)
+                break
+
     total = sum(i.n_params for i in nodes.values())
-    return Inference(graph.name, order, nodes, outputs, errors, warnings, total)
+    return Inference(graph.name, order, nodes, outputs, errors, warnings, total, softmax)
+
+
+def _softmax_end(graph: Graph, nodes: dict[str, NodeInfo], nid: str, root: Graph,
+                 depth: int = 0) -> tuple[str, str, list[str]] | None:
+    """When output ``nid`` is a Softmax's result, passing through Output layers
+    and into blocks: the node in this graph to put the warning on, the Softmax's
+    id, and the blocks it sits in, outermost first."""
+    node = graph.nodes[nid]
+    if node.op == "Softmax":
+        return nid, nid, []
+    if node.op == "Output":
+        srcs = graph.inputs_of(nid)
+        return _softmax_end(graph, nodes, srcs[0], root, depth) if srcs else None
+    info = nodes.get(nid)
+    if node.op == "Block" and info and info.inner and info.inner.outputs and depth < MAX_BLOCK_DEPTH:
+        name = info.params["block"]
+        found = _softmax_end(root.blocks[name], info.inner.nodes, info.inner.outputs[0], root, depth + 1)
+        if found:
+            return nid, found[1], [name, *found[2]]
+    return None
 
 
 def _input_spec(info: NodeInfo, input_specs: list[TensorSpec] | None) -> TensorSpec:

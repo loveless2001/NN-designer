@@ -480,6 +480,10 @@ button.link {
   border-color: #f87171;
   background: #fff7f7;
 }
+.layer.has-warning {
+  border-color: #fbbf24;
+  background: #fffdf5;
+}
 .layer.flash {
   animation: agent-flash 2.5s ease-out;
 }
@@ -540,6 +544,16 @@ button.link {
 .layer-error {
   margin-top: 5px;
   color: #b91c1c;
+  font-size: 10.5px;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.layer-warning {
+  margin-top: 5px;
+  color: #92400e;
   font-size: 10.5px;
   line-height: 1.3;
   display: -webkit-box;

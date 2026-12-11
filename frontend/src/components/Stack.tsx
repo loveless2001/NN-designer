@@ -68,6 +68,7 @@ export function StackPanel(props: {
           </button>
         ))}
       </div>
+      {stack.warning && <div className="callout warn">{stack.warning}</div>}
       {tab === "tokenizer" && <TokenizerPanel {...props} />}
       {tab === "train" && <TrainPanel {...props} />}
       {tab === "generate" && <GeneratePanel {...props} />}
@@ -89,6 +90,7 @@ export function StackSummary({ stack, run, onOpen }: { stack: StackInfo; run: Ru
       <p className="muted small">
         Text → tokenizer → this graph → logits over {fullCount(stack.lm.vocab)} tokens → softmax → next token.
       </p>
+      {stack.warning && <div className="callout warn">{stack.warning}</div>}
       <div className="stack-links">
         <button onClick={() => onOpen("tokenizer")}>
           <b>Tokenizer</b>
@@ -123,6 +125,7 @@ function ImageSummary({ stack, run, onOpen }: { stack: StackInfo; run: RunInfo |
         Pictures [B, {img.shape.join(", ")}] → this graph → {fullCount(img.classes)} class scores → softmax → the
         likeliest class.
       </p>
+      {stack.warning && <div className="callout warn">{stack.warning}</div>}
       <div className="stack-links">
         <button onClick={() => onOpen("data")}>
           <b>Data</b>

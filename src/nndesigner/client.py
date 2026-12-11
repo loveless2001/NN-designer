@@ -234,6 +234,8 @@ class RemoteGraph:
         stops the run. With ``wait=False`` it returns at once. Returns the run."""
         self.app._post(self._path("/train"), {"settings": settings, "fresh": fresh})
         run = self.app.training()
+        if progress and run and run.get("warning"):
+            print(f"warning: {run['warning']}", flush=True)
         if not wait:
             return run
         shown, last = -1, 0.0

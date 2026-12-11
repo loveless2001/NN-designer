@@ -3,6 +3,7 @@ import pytest
 from nndesigner.graph import Graph, GraphError, Node
 from nndesigner.ops import ParamError, get_op
 from nndesigner.shapes import infer
+from nndesigner.templates import TEMPLATES, build_template
 
 
 def chain(*layers):
@@ -260,3 +261,31 @@ def test_dead_ends_are_warned_about():
     inf = infer(g)
     assert inf.outputs == ["out"]
     assert "dangling: does not reach any output" in inf.warnings
+
+
+def test_a_final_softmax_is_warned_about():
+    head = [("x", "Input", {"shape": ["B", 784]}), ("fc", "Linear", {"out_features": 10})]
+    inf = infer(chain(*head, ("probs", "Softmax", {})))
+    assert inf.ok
+    assert inf.softmax_output.startswith("probs: this Softmax turns the model's output into probabilities")
+    assert "raw scores (logits)" in inf.softmax_output and inf.softmax_output in inf.warnings
+    # through an Output layer
+    assert infer(chain(*head, ("probs", "Softmax", {}), ("out", "Output", {}))).softmax_output.startswith("probs: ")
+    # at the end of a block the model ends with: the warning goes on the block
+    g = chain(*head)
+    b = Graph("Head")
+    b.add_node(Node("x", "Input", {"index": 0}))
+    b.add_node(Node("p", "Softmax"))
+    b.connect("x", "p")
+    g.blocks["Head"] = b
+    g.add_node(Node("head", "Block", {"block": "Head"}))
+    g.connect("fc", "head")
+    assert infer(g).softmax_output.startswith("head: the Softmax p at the end of block Head turns")
+
+
+def test_a_softmax_inside_the_model_is_fine():
+    head = [("x", "Input", {"shape": ["B", 784]}), ("fc", "Linear", {"out_features": 10})]
+    assert infer(chain(*head, ("probs", "Softmax", {}), ("fc2", "Linear", {"out_features": 3}))).softmax_output is None
+    for t in TEMPLATES:  # attention's Softmax sits inside the blocks
+        inf = infer(build_template(t))
+        assert inf.softmax_output is None and inf.warnings == [], t

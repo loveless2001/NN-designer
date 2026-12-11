@@ -285,6 +285,8 @@ export interface StackInfo {
   image?: { input: string; output: string; shape: number[]; classes: number } | null;
   image_datasets?: ImageDatasetInfo[];
   reason?: string;
+  /** A problem training will not fix, e.g. a final Softmax (also among the graph's warnings). */
+  warning?: string | null;
   tokenizer?: TokenizerInfo;
   training?: Record<string, number | string>;
   weights?: WeightsInfo | null;

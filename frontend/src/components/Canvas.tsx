@@ -124,6 +124,7 @@ export function Canvas(props: CanvasProps) {
         data: {
           node: n,
           info: inference?.nodes[n.id],
+          warning: inference?.warnings.find((w) => w.startsWith(`${n.id}: `))?.slice(n.id.length + 2),
           spec: specs[n.op],
           isOutput: outputs.has(n.id),
           flash: flash.has(n.id),

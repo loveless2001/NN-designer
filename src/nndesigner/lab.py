@@ -184,6 +184,7 @@ class Run:
     tokens_per_sec: float = 0.0
     kind: str = "text"  # text (a language model) or image (a classifier)
     images_per_sec: float = 0.0
+    warning: str | None = None  # a problem with the design that training will not fix, e.g. a final Softmax
     started: float = field(default_factory=time.time)
     ended: float | None = None
     history: list[dict] = field(default_factory=list)
@@ -208,6 +209,7 @@ class Run:
              "error": self.error, "device": self.device, "params": self.params, "tokenizer": self.tokenizer,
              "tokens_per_sec": round(self.tokens_per_sec), "images_per_sec": round(self.images_per_sec),
              "accuracy": acc, "elapsed": round((self.ended or time.time()) - self.started, 1),
+             "warning": self.warning,
              "sample": self.samples[-1] if self.samples else None}
         if history:
             d["history"] = _thin(self.history, MAX_HISTORY_POINTS)
@@ -518,7 +520,7 @@ class Lab:
                 self.ws.edit(doc.id, author, "training settings: " + ", ".join(f"{k}={v}" for k, v in changed.items()),
                              lambda g: g.meta.__setitem__("training", dict(cfg)))
             self._runs += 1
-            run = Run(self._runs, doc.id, cfg, author)
+            run = Run(self._runs, doc.id, cfg, author, warning=inference.softmax_output)
             self.run = run
             run.thread = threading.Thread(target=self._train,
                                           args=(run, lambda: self._train_inner(run, graph, inference, lm, fresh)),
@@ -992,6 +994,7 @@ class Lab:
             return out
         out["lm"] = {"input": lm.input_id, "vocab": lm.vocab, "max_len": lm.max_len, "context": lm.context,
                      "output": doc.inference.outputs[0]}
+        out["warning"] = doc.inference.softmax_output
         tcfg = self.tokenizer_config(doc.graph, lm)
         tinfo: dict[str, Any] = {"kind": tcfg["kind"], "fitted": is_fitted(tcfg), "set": "tokenizer" in doc.graph.meta,
                                  "dataset": tcfg.get("dataset"), "repo": tcfg.get("repo"),

@@ -9,11 +9,13 @@ export type LayerData = {
   spec?: OpSpec;
   isOutput: boolean;
   flash: boolean;
+  /** the graph's warning about this layer, without the "id: " prefix */
+  warning?: string;
 };
 export type LayerNodeType = Node<LayerData, "layer">;
 
 function LayerNodeView({ data, selected }: NodeProps<LayerNodeType>) {
-  const { node, info, spec, isOutput, flash } = data;
+  const { node, info, spec, isOutput, flash, warning } = data;
   const color = CATEGORY_COLORS[spec?.category ?? "shape"] ?? "#64748b";
   const isInput = node.op === "Input";
   const isExperts = node.op === "Experts";
@@ -22,7 +24,7 @@ function LayerNodeView({ data, selected }: NodeProps<LayerNodeType>) {
   const topK = Number(node.params.top_k ?? 2);
   const repeat = Number(node.params.repeat ?? 1);
   const looped = isBlock && node.params.shared === true;
-  const classes = ["layer", selected && "selected", info?.error && "has-error", flash && "flash", isBlock && "is-block", looped && "is-loop"]
+  const classes = ["layer", selected && "selected", info?.error ? "has-error" : warning && "has-warning", flash && "flash", isBlock && "is-block", looped && "is-loop"]
     .filter(Boolean)
     .join(" ");
 
@@ -46,10 +48,16 @@ function LayerNodeView({ data, selected }: NodeProps<LayerNodeType>) {
       <div className="layer-id">{node.id}</div>
       <div className="layer-sub">{paramSummary(node) || spec?.summary}</div>
       {isOutput && info?.out && <div className="layer-out">output {shapeText(info.out, info.dtype)}</div>}
-      {info?.error && (
+      {info?.error ? (
         <div className="layer-error" title={info.error}>
           {info.error}
         </div>
+      ) : (
+        warning && (
+          <div className="layer-warning" title={warning}>
+            {warning}
+          </div>
+        )
       )}
       {isExperts ? (
         <div className="repeat-badge" title={`${experts} experts, each with its own weights; each token runs ${topK}`}>

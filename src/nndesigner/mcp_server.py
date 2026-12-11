@@ -334,6 +334,8 @@ def _run_text(r: dict) -> str:
                      f"{human_count(r['params'])} parameters, tokenizer {r['tokenizer']}")
     if r.get("message"):
         lines.append(r["message"])
+    if r.get("warning"):
+        lines.append(f"warning: {r['warning']}")
     if r.get("error"):
         lines.append(f"error: {r['error']}")
     if r.get("sample"):

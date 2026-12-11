@@ -9,10 +9,10 @@ from starlette.testclient import TestClient
 from nndesigner import service
 from nndesigner.codegen import generate_code
 from nndesigner.compile import GraphModule
-from nndesigner.graph import Graph
+from nndesigner.graph import Graph, Node
 from nndesigner.datasets import DatasetError, Datasets
 from nndesigner.lab import LabError, get_lab, lm_info
-from nndesigner.mcp_server import create_server
+from nndesigner.mcp_server import _run_text, create_server
 from nndesigner.ops import ShapeError, TensorSpec, get_op, validate_params
 from nndesigner.shapes import infer
 from nndesigner.store import Workspace
@@ -465,3 +465,35 @@ def test_mixture_of_experts_trains_and_shows_its_routing(tmp_path):
     mcp = create_server(ws)
     text = str(asyncio.run(mcp.call_tool("routing", {"prompt": "12+3=", "graph": "moe"})))
     assert "4 experts, top 2" in text and "Layer 2:" in text and "->e" in text
+
+
+def _ending_in_softmax(name: str, first: list) -> Graph:
+    g = Graph(name)
+    prev = None
+    for nid, op, params in [*first, ("probs", "Softmax", {})]:
+        g.add_node(Node(nid, op, params))
+        if prev:
+            g.connect(prev, nid)
+        prev = nid
+    return g
+
+
+def test_training_a_model_that_ends_in_softmax_warns(tmp_path):
+    ws = Workspace(tmp_path)
+    lab = get_lab(ws)
+    lm = ws.add_document("lm", _ending_in_softmax("lm", [
+        ("x", "Input", {"shape": ["B", "T"], "dtype": "long"}),
+        ("emb", "Embedding", {"num_embeddings": 256, "embedding_dim": 16}),
+        ("head", "Linear", {"out_features": 256})]))
+    mlp = ws.add_document("mlp", _ending_in_softmax("mlp", [
+        ("x", "Input", {"shape": ["B", 1, 28, 28]}), ("flat", "Flatten", {}),
+        ("fc", "Linear", {"out_features": 10})]))
+    for doc, kind, settings in [(lm, "lm", {"dataset": "addition", "block_size": 16}), (mlp, "image", {})]:
+        stack = lab.stack(doc.id)
+        assert stack[kind] is not None  # still recognised and trainable
+        assert stack["warning"].startswith("probs: this Softmax turns the model's output into probabilities")
+        lab.start(doc.id, {"steps": 3, "eval_every": 3, "batch_size": 8, **settings})
+        run = finish(lab)
+        assert run.summary()["warning"] == stack["warning"]
+        assert f"warning: {stack['warning']}" in _run_text(run.summary())
+    assert lab.stack(tiny_llama(ws))["warning"] is None

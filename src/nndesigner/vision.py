@@ -165,7 +165,7 @@ class ImageLab(Lab):
                 self.ws.edit(doc.id, author, "training settings: " + ", ".join(f"{k}={v}" for k, v in changed.items()),
                              lambda g: g.meta.__setitem__("training", dict(cfg)))
             self._runs += 1
-            run = Run(self._runs, doc.id, cfg, author, kind="image")
+            run = Run(self._runs, doc.id, cfg, author, kind="image", warning=inference.softmax_output)
             self.run = run
             run.thread = threading.Thread(
                 target=self._train, args=(run, lambda: self._train_images(run, graph, inference, info, fresh)),
@@ -561,6 +561,7 @@ class ImageLab(Lab):
             listing.append({**d, "fits": fits, "note": note})
         out["image"] = {"input": info.input_id, "output": info.output_id, "shape": list(info.shape),
                         "classes": info.classes}
+        out["warning"] = doc.inference.softmax_output
         out["image_datasets"] = listing
         out["training"] = image_training_config({}, doc.graph.meta.get("training"), info)
         meta = self.weights_meta(doc.id)
