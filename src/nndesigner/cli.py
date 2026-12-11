@@ -3,9 +3,20 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import logging
 import os
 import sys
 from pathlib import Path
+
+
+class _DroppedConnections(logging.Filter):
+    """On Windows, asyncio logs a traceback whenever a client drops a connection
+    instead of closing it (a reloaded canvas, an MCP client going away). Nothing
+    is lost, so keep these out of the server's output."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        return not isinstance(exc, ConnectionResetError)
 
 
 def default_workspace() -> Path:
@@ -116,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         import threading
         import webbrowser
         threading.Timer(1.0, webbrowser.open, [f"{base}/"]).start()
+    logging.getLogger("asyncio").addFilter(_DroppedConnections())
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning", timeout_graceful_shutdown=2)
     return 0
 

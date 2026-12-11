@@ -92,7 +92,8 @@ def _absolute(path: str) -> str:
 
 
 def create_server(ws: Workspace) -> MCPServer:
-    mcp = MCPServer(name="nn-designer", instructions=INSTRUCTIONS, version="0.1.0")
+    # WARNING: at INFO the library logs every MCP client connecting and leaving
+    mcp = MCPServer(name="nn-designer", instructions=INSTRUCTIONS, version="0.1.0", log_level="WARNING")
 
     def tool(fn):
         return mcp.tool()(_tool_errors(fn))
