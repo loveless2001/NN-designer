@@ -307,28 +307,20 @@ class Workspace:
     # ----- convenience edit operations (used by MCP tools and the canvas) --
     def add_layer(self, op: str, params: dict | None = None, inputs: list[str] | None = None,
                   node_id: str | None = None, block: str | None = None, doc_id: str | None = None,
-                  author: str = "agent", pos: list[float] | None = None, insert: bool = False) -> str:
-        """Add a layer fed by `inputs`. With insert, one input, and exactly one layer
-        reading that input, that layer reads the new one instead, so it slots into the
-        chain. A value read by several layers (a skip connection) gets a new branch."""
+                  author: str = "agent", pos: list[float] | None = None, insert: bool = False,
+                  before: str | None = None) -> str:
+        """Add a layer fed by `inputs`. With insert, and exactly one layer reading the
+        first input, that layer reads the new one instead, so it slots into the chain.
+        A value read by several layers (a skip connection) gets a new branch. With
+        before=<layer>, the new layer goes in front of that layer: it reads what fed
+        that layer's first input, and the layer reads it."""
         spec = get_op(op)
         params = dict(params or {})
         if op != "Input" or block is None:
             validate_params(spec, params)  # fail fast with a clear message
-
-        def apply(g: Graph) -> str:
-            t = _target(g, block)
-            nid = node_id or t.new_id(op)
-            t.add_node(Node(nid, op, params, pos=list(pos) if pos else None))
-            readers = [e for e in t.edges if inputs and e.src == inputs[0]]
-            for port, src in enumerate(inputs or []):
-                t.connect(src, nid, port)
-            if insert and len(inputs or []) == 1 and len(readers) == 1:
-                t.edges = [Edge(nid, e.dst, e.port) if e is readers[0] else e for e in t.edges]
-            return nid
-
         where = f" in block {block}" if block else ""
-        return self.edit(doc_id, author, lambda nid: f"add {op} {nid}{where}", apply)
+        return self.edit(doc_id, author, lambda nid: f"add {op} {nid}{where}",
+                         lambda g: place_layer(_target(g, block), op, params, inputs, node_id, pos, insert, before))
 
     def connect(self, src: str, dst: str, port: int | None = None, block: str | None = None,
                 doc_id: str | None = None, author: str = "agent", replace: bool = False) -> None:
@@ -600,6 +592,28 @@ class Workspace:
             self._move_document_files(doc, path, history)
         self.docs[doc.id] = doc
         self.active = self.active or doc.id
+
+
+def place_layer(t: Graph, op: str, params: dict, inputs: list[str] | None = None, node_id: str | None = None,
+                pos: list[float] | None = None, insert: bool = False, before: str | None = None) -> str:
+    """The add_layer edit on graph (or block) ``t``; suggestions try it on a copy."""
+    inputs = list(inputs or [])
+    if before is not None:
+        t.node(before)
+        if inputs:
+            raise GraphError("give inputs or before, not both: before takes the input of that layer")
+        inputs = [e.src for e in t.edges if e.dst == before and e.port == 0]
+    nid = node_id or t.new_id(op)
+    t.add_node(Node(nid, op, dict(params), pos=list(pos) if pos else None))
+    readers = [e for e in t.edges if inputs and e.src == inputs[0]]
+    for port, src in enumerate(inputs):
+        t.connect(src, nid, port)
+    if before is not None:
+        t.edges = [e for e in t.edges if not (e.dst == before and e.port == 0)]
+        t.connect(nid, before, 0)
+    elif insert and inputs and len(readers) == 1:
+        t.edges = [Edge(nid, e.dst, e.port) if e is readers[0] else e for e in t.edges]
+    return nid
 
 
 def _target(g: Graph, block: str | None) -> Graph:

@@ -252,6 +252,12 @@ export default function App() {
 
   const graph = viewGraph(doc, block);
   const inference = viewInference(doc, block);
+  // The model's structure without positions: suggestions are fetched again when it changes.
+  const graphVersion = useMemo(() => {
+    const shape = (g: Graph) => [g.nodes.map((n) => [n.id, n.op, n.params]), g.edges];
+    const g = doc?.graph;
+    return g ? JSON.stringify([shape(g), Object.entries(g.blocks ?? {}).map(([k, b]) => [k, shape(b)])]) : "";
+  }, [doc?.graph]);
   const stages = useMemo<StageSpec | null>(() => {
     if (block || !doc || !stack || stack.doc !== doc.id) return null;
     const t = stack.tokenizer;
@@ -692,8 +698,15 @@ export default function App() {
                   info={inference?.nodes[selectedNode.id]}
                   spec={specFor(selectedNode.op)}
                   graph={graph}
+                  docId={doc.id}
+                  block={block}
+                  version={graphVersion}
                   blockNames={blockNames.filter((b) => b !== block)}
                   inBlock={Boolean(block)}
+                  onApply={async (s) => {
+                    const id = await edit(s.edit);
+                    if (typeof id === "string") setSelected(id); // the new layer: its own suggestions come next
+                  }}
                   onSetParams={(params) => edit({ action: "set_params", node: selectedNode.id, params })}
                   onRename={async (newId) => {
                     const before = selectedNode.id;

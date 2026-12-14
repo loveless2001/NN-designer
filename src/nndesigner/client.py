@@ -176,12 +176,25 @@ class RemoteGraph:
 
     # ----- editing -----------------------------------------------------------
     def add_layer(self, op: str, inputs: list[str] | str | None = None, *, id: str | None = None,
-                  block: str | None = None, insert: bool = False, **params: Any) -> str:
+                  block: str | None = None, insert: bool = False, before: str | None = None,
+                  **params: Any) -> str:
         """Add a layer fed by ``inputs``; returns its id. ``insert`` slots it
-        between its input and what that fed. E.g. ``add_layer("Linear", "x", out_features=10)``."""
+        between its input and what that fed; ``before="fc2"`` puts it in front
+        of layer fc2 instead. E.g. ``add_layer("Linear", "x", out_features=10)``."""
         if isinstance(inputs, str):
             inputs = [inputs]
-        return self._edit("add_layer", op=op, params=params, inputs=inputs, id=id, block=block, insert=insert)
+        return self._edit("add_layer", op=op, params=params, inputs=inputs, id=id, block=block, insert=insert,
+                          before=before)
+
+    def suggest(self, node: str, *, block: str | None = None) -> dict:
+        """Hints about layer ``node`` and suggestions for what goes after it, in
+        front of it, or into it, each checked against the shapes. Pass one of
+        ``["suggestions"]`` to :meth:`apply`."""
+        return self.app._post(self._path("/suggest"), {"node": node, "block": block})
+
+    def apply(self, suggestion: dict, *, block: str | None = None) -> str | None:
+        """Make the edit of a suggestion from :meth:`suggest`; returns the new layer's id, if it adds one."""
+        return self._edit(**{**suggestion["edit"], "block": block})
 
     def connect(self, src: str, dst: str, port: int | None = None, *, block: str | None = None,
                 replace: bool = False) -> None:

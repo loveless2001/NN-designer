@@ -437,3 +437,31 @@ export interface FeatureResult {
   trained: boolean;
   note: string;
 }
+
+/** Advice about one layer, from /api/graphs/<id>/suggest. */
+export interface Hint {
+  level: "tip" | "note";
+  text: string;
+}
+
+/** A ready edit, already tried against the shapes: what it gives and what it costs. */
+export interface Suggestion {
+  kind: "after" | "before" | "input" | "change";
+  label: string;
+  why: string;
+  edit: Record<string, unknown>;
+  out: Dim[] | null;
+  dtype: string | null;
+  params: number;
+  fix: boolean;
+}
+
+export interface Suggestions {
+  node: string;
+  op: string;
+  block: string | null;
+  out: Dim[] | null;
+  dtype: string | null;
+  hints: Hint[];
+  suggestions: Suggestion[];
+}

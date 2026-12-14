@@ -105,6 +105,19 @@ with a reason. Opening a design file never runs code from it.
   shapes, the equivalent PyTorch constructor and its paper. With nothing
   selected it shows the graph: totals, problems, source, and for templates and
   imports a form to rebuild the model at another size.
+- **Suggestions**: under the selected layer, what usually comes next (after a
+  Conv2d: BatchNorm, then ReLU; after a pool: more filters, or Flatten and the
+  classifier), what could go in front of it, and for a layer with nothing
+  feeding it, which layers could. Each one was tried on a copy of the graph
+  first, so it adds no shape error; it shows the shape it gives and the
+  parameters it adds. Click one to make it: the new layer is selected, with its
+  own suggestions, so a model can be built click by click. Hints point out
+  likely mistakes, each with its fix when there is one: a Linear on
+  `[B, C, H, W]` (Flatten first), two Linears with no activation between them,
+  attention without a residual Add, BatchNorm on a sequence, a setting that
+  causes an error (attention heads that don't divide the width). On the last
+  layer they say whether the app will train the model as a language model or
+  an image classifier, and if not, what's still missing.
 - **Info cards**: click a layer to see what it does, its shapes, the PyTorch
   code for it (the same lines "Export code" writes), its weights and, for the
   custom layers, the code they run. Dragging never opens one; Escape or a click
@@ -266,7 +279,8 @@ in 500 steps, mostly mixing up circles and hexagons, while an MLP stays near
 | `list_graphs`, `use_graph`, `get_graph` | Switch between and read graphs: every layer with inputs, shape and parameter count |
 | `rename_graph`, `duplicate_graph`, `delete_graph` | Manage graphs; deleted ones go to the workspace trash |
 | `save_graph`, `open_graph` | Write a design file to, or open one from, an absolute path (for example in your repo) |
-| `add_layer`, `connect`, `remove`, `set_params`, `create_block` | Edit; each edit returns the new shapes and any errors |
+| `add_layer`, `connect`, `remove`, `set_params`, `create_block` | Edit; each edit returns the new shapes and any errors. `add_layer` takes `insert=True` to slot a layer into a chain, or `before=<layer>` to put it in front of one |
+| `suggest_layers` | Hints about a layer and what usually goes after it, in front of it or into it, each checked against the shapes and given with the edit call to make |
 | `resize_model` | Rebuild a template-based or imported model at another size |
 | `history` | Change log (who changed what), undo, redo |
 | `test_forward` | Build the real PyTorch model, run random inputs through it, and check every layer's output against its predicted shape |
@@ -320,6 +334,9 @@ c.evaluate()["confusion"]                  # tensor [true class, predicted]
 c.classify(pixels=my_28x28_tensor)         # its guess for your own picture, values 0-1
 c.feature_maps("c1", index=0)["calls"][0]["maps"]   # tensor [channels, H, W]
 g.show()                                   # switch the canvas to this graph
+
+s = c.suggest("c1")                        # hints, and layers to add, each checked against the shapes
+c.apply(s["suggestions"][0])               # make one: returns the new layer's id
 ```
 
 The client uses the canvas's own local API (`/api/...`), which may still

@@ -19,7 +19,7 @@ import anyio
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
-from . import images, service
+from . import images, service, suggest
 from .graph import Graph
 from .hub import import_from_hub
 from .lab import get_lab
@@ -150,6 +150,10 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
     def explain(params, body):
         return service.explain_node(ws.get(params["doc_id"]), str(body["node"]), body.get("block") or None)
 
+    @route("/api/graphs/{doc_id}/suggest", "POST")
+    def suggestions(params, body):
+        return suggest.suggest(ws.get(params["doc_id"]), str(body["node"]), body.get("block") or None)
+
     @route("/api/graphs/{doc_id}/attention", "POST")
     def attention(params, body):
         return lab.attention(params["doc_id"], body.get("node") or None, body.get("block") or None,
@@ -264,7 +268,7 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
         result: Any = None
         if a == "add_layer":
             result = ws.add_layer(body["op"], body.get("params"), body.get("inputs"), body.get("id"), block,
-                                  doc_id, who, body.get("pos"), bool(body.get("insert")))
+                                  doc_id, who, body.get("pos"), bool(body.get("insert")), body.get("before"))
         elif a == "connect":
             ws.connect(body["src"], body["dst"], body.get("port"), block, doc_id, who, bool(body.get("replace")))
         elif a == "remove":

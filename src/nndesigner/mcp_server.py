@@ -14,7 +14,7 @@ import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import images, service, summary
+from . import images, service, suggest, summary
 from .graph import Graph
 from .hub import import_from_hub
 from .lab import get_lab
@@ -30,6 +30,8 @@ you change. Shapes use 'B' for batch and 'T' for sequence length.
 Start with list_templates + new_graph, or import_model with a Hugging Face link.
 Sizes that follow from the input (in_features, in_channels...) are inferred:
 only set real design choices. Every edit returns the new shapes and any errors.
+suggest_layers(node) gives hints about a layer and what usually goes before or after
+it, each already checked against the shapes, with the add_layer call to make.
 Repeated structure lives in blocks: create_block, add layers with block=<name>,
 then add a layer of type 'Block' with params {"block": <name>, "repeat": n}.
 Repeat stacks n copies with their own weights; add "shared": true to loop one
@@ -211,12 +213,16 @@ def create_server(ws: Workspace) -> MCPServer:
     # ----- edits ---------------------------------------------------------
     @tool
     def add_layer(op: str, params: dict[str, Any] | None = None, inputs: list[str] | None = None,
-                  id: str | None = None, block: str | None = None) -> str:
+                  id: str | None = None, block: str | None = None, insert: bool = False,
+                  before: str | None = None) -> str:
         """Add a layer to the active graph (or inside block=<name>). 'inputs'
         lists the layers feeding it, in port order. Example: op='Conv2d',
         params={'out_channels': 16, 'kernel_size': 3, 'padding': 1},
-        inputs=['img']. See list_layers for types and parameters."""
-        nid = ws.add_layer(op, params, inputs, id, block)
+        inputs=['img']. See list_layers for types and parameters.
+        insert=True slots it in after its first input: the one layer that
+        read that input reads the new layer instead. before=<layer> puts it
+        in front of that layer (give no inputs then)."""
+        nid = ws.add_layer(op, params, inputs, id, block, insert=insert, before=before)
         doc = ws.get()
         g = doc.graph if block is None else doc.graph.blocks[block]
         if block is None:
@@ -224,6 +230,14 @@ def create_server(ws: Workspace) -> MCPServer:
         else:
             line = f"  {nid} added to block {block} (shapes resolve where the block is used)"
         return after_edit(f"added:\n{line}")
+
+    @tool
+    def suggest_layers(node: str, block: str | None = None, graph: str | None = None) -> str:
+        """Hints about layer `node` and what usually goes after it, in front of
+        it, or into it. Each suggestion was tried on a copy of the graph and
+        adds no shape error; it comes with its resulting shape and the edit
+        call to make (add_layer, connect or set_params)."""
+        return suggest.suggestions_text(suggest.suggest(ws.get(graph), node, block))
 
     @tool
     def connect(src: str, dst: str, port: int | None = None, block: str | None = None) -> str:

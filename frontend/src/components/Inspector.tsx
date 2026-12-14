@@ -1,15 +1,21 @@
 import { useEffect, useState } from "react";
 import { CATEGORY_COLORS, fullCount, humanCount, safeUrl, shapeText } from "../format";
-import type { Catalog, Doc, GNode, Graph, Inference, NodeInfo, OpSpec } from "../types";
+import type { Catalog, Doc, GNode, Graph, Inference, NodeInfo, OpSpec, Suggestion } from "../types";
 import { ParamField } from "./ParamField";
+import { LayerSuggestions } from "./Suggest";
 
 interface NodeProps {
   node: GNode;
   info?: NodeInfo;
   spec?: OpSpec;
   graph: Graph;
+  docId: string;
+  block: string | null;
+  /** Changes whenever the model's layers, settings or connections do. */
+  version: string;
   blockNames: string[];
   inBlock: boolean;
+  onApply: (s: Suggestion) => Promise<void>;
   onSetParams: (params: Record<string, unknown>) => void;
   onRename: (newId: string) => void;
   onDelete: () => void;
@@ -73,6 +79,8 @@ export function NodeInspector(p: NodeProps) {
           Open {node.op === "Experts" ? "the expert" : "block"} {String(node.params.block)} ↗
         </button>
       )}
+
+      <LayerSuggestions docId={p.docId} block={p.block} node={node.id} version={p.version} onApply={p.onApply} />
 
       {params.length > 0 && <h4>Settings</h4>}
       {params.map((param) => (
