@@ -977,6 +977,18 @@ class Lab:
                 "calls": out_calls, "n_experts": n, "top_k": k, "normalize": p["normalize"],
                 "trained": meta is not None, "note": note, "weights": _weights_summary(meta)}
 
+    # ----- looking inside: how information moves between tokens ------------
+    def flow(self, doc_id: str | None, prompt: str = "", **options: Any) -> dict:
+        """Every arrow between two tokens, with its attention and the effect of
+        cutting it on the prediction; see ``flow.flow``."""
+        from .flow import flow
+        return flow(self, doc_id, prompt, **options)
+
+    def kv_cache(self, doc_id: str | None, prompt: str = "", **options: Any) -> dict:
+        """What a KV cache would hold while the model continues ``prompt``; see ``flow.kv_cache``."""
+        from .flow import kv_cache
+        return kv_cache(self, doc_id, prompt, **options)
+
     # ----- one view of the whole stack -------------------------------------
     def stack(self, doc_id: str | None) -> dict:
         """Everything around the graph: is it a language model, its tokenizer,

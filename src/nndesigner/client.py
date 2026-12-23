@@ -310,6 +310,29 @@ class RemoteGraph:
         r["pieces"] = [t["text"] for t in r["tokens"]]
         return r
 
+    def flow(self, prompt: str, target: int | None = None, cuts: list | None = None, max_tokens: int = 24,
+             passes: dict[str, int] | None = None) -> dict:
+        """Which earlier tokens the prediction at token ``target`` (default: the
+        last) depends on. Adds tensors [calls, reader, read] to the app's
+        answer: ``attention`` (mean over heads) and ``effect``, the share of the
+        prediction that moves when only that arrow is cut (nan: not an arrow,
+        or cannot reach the target). ``cuts``, a list of [call, reader, read], are cut
+        together; ``before`` and ``after`` hold the prediction."""
+        import torch
+        r = self.app._post(self._path("/flow"), {"prompt": prompt, "target": target, "cuts": _plain(cuts),
+                                                  "max_tokens": max_tokens, "passes": passes})
+        nan = float("nan")
+        r["attention"] = torch.tensor([c["attention"] for c in r["calls"]])
+        r["effect"] = torch.tensor([[[nan if v is None else v for v in row] for row in c["effect"]] for c in r["calls"]])
+        r["pieces"] = [t["text"] for t in r["tokens"]]
+        return r
+
+    def kv_cache(self, prompt: str, new_tokens: int = 8, passes: dict[str, int] | None = None) -> dict:
+        """What a KV cache would hold while the model continues ``prompt``: per
+        layer (``calls``) the key/value heads and sizes, ``values_per_token``
+        overall, and ``steps``, the token each step predicts."""
+        return self.app._post(self._path("/kv_cache"), {"prompt": prompt, "new_tokens": new_tokens, "passes": passes})
+
     # ----- image classifiers ---------------------------------------------
     def classify(self, index: int | None = None, pixels: Any = None, dataset: str | None = None) -> dict:
         """The model's guess for a validation picture (``index``) or your own

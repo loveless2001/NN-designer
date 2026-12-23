@@ -219,6 +219,28 @@ line break, and at the `=` heads of the last layer look back at the digits
 being added. In a looped model the heatmap has one grid per pass ("core,
 pass 3"), and the same slider changes how many passes it shows.
 
+**Flow · KV cache** (on the graph's side panel and in the Generate tab) shows a
+prompt moving through the whole model: tokens left to right, layers bottom to
+top, and an arrow wherever a token reads an earlier one.
+
+- **What the prediction depends on.** Each arrow is cut on its own, and its
+  thickness is the share of the next-token probability that moves. That is
+  measured because attention doesn't tell you: in a small adder, an arrow with
+  71% of the attention changed nothing when cut, while one with 29% moved a
+  quarter of the prediction. Switch to attention to compare, click arrows to
+  cut them together and see the prediction before and after, or click another
+  token's prediction to explain that one. Two arrows that carry the same
+  information can each look unimportant until both are cut. It uses up to 24
+  tokens, the end of a longer prompt.
+- **KV cache.** Steps through generation: which keys and values each layer
+  computes, which it reads back, how large the cache grows, and how many tokens
+  it saves running. Grouped-query attention stores fewer of them, and every pass
+  of a loop stores its own. It also checks on your model that the prompt's keys
+  and values stay the same while the text grows. This shows what a cache would
+  hold: Generate itself keeps none and runs the whole text for every token.
+
+Both need `attention: "explicit"`, like the heatmap.
+
 Click an `Experts` layer to see its routing for a prompt: a grid of tokens by
 experts, shaded by the router's probability, with the experts each token was
 sent to outlined, and bars on top for each expert's share of the tokens. It
@@ -290,6 +312,8 @@ in 500 steps, mostly mixing up circles and hexagons, while an MLP stays near
 | `train` | Start, check or stop training; can wait for it and report loss, speed, and a sample or the accuracy |
 | `generate` | Sample text, with each token's probability and the alternatives it beat; `passes` runs loops more or fewer times |
 | `attention` | Run a prompt and report where each layer's heads look (per pass of a loop), and what each head tends to do |
+| `flow` | Cut each arrow between tokens and report which ones the prediction depends on; or cut several and compare the prediction |
+| `kv_cache` | What a KV cache would hold per layer while generating, its size, and the work it saves |
 | `routing` | Run a prompt through a mixture of experts and report each expert's share of the tokens and where each token went |
 | `evaluate` | An image classifier's accuracy, per class, the confusion matrix and its surest mistakes |
 | `classify` | One validation picture (drawn in characters), its true class and the model's probabilities |
@@ -324,6 +348,8 @@ g.set_tokenizer("char", dataset="addition", fit_model=True)
 g.train(dataset="addition", steps=500)     # prints progress; Ctrl-C stops it
 print(g.generate("37+45=", 4, temperature=0))
 att = g.attention("37+45=")["weights"]     # tensor [layers, heads, query, key]
+g.flow("37+45=")["effect"]                 # tensor [layers, reader, read]: what cutting each arrow moves
+g.kv_cache("37+45=")["values_per_token"]   # numbers a KV cache would store per token
 g.generate("37+45=", 4, passes={"core": 8})   # a looped model, run 8 times per token
 g.routing("37+45=")["probs"]               # a mixture of experts: tensor [layers, tokens, experts]
 model = g.module()                         # the trained model, to use in your own code
@@ -399,6 +425,7 @@ src/nndesigner/
   datasets.py   built-in generated datasets and your own text
   images.py     picture datasets: drawn here or downloaded; fitting them to an input
   lab.py        training loop, weights, generation (softmax + sampling)
+  flow.py       what a prediction depends on (cutting arrows), and the KV cache
   vision.py     image classifiers: training, predictions, mix-ups, feature maps
   mcp_server.py MCP tools
   api.py        Python API: load, template, Design (no app needed)

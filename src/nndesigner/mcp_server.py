@@ -522,6 +522,72 @@ def _add_lab_tools(ws: Workspace, tool) -> None:
         return await anyio.to_thread.run_sync(run)
 
     @tool
+    async def flow(prompt: str, target: int | None = None, cuts: list[list[int]] | None = None,
+                   passes: dict[str, int] | None = None, graph: str | None = None) -> str:
+        """Look inside: which earlier tokens does a prediction really depend on?
+        An arrow is one token reading an earlier one in one layer. Cuts each
+        arrow in turn and reports the share of the next-token probability that
+        moves (its effect), which often disagrees with its attention weight.
+        target is the token whose prediction to explain (default: the last,
+        counted from 0). cuts, a list of [layer, reader, read] counted from 0,
+        are cut together, with the prediction before and after. Needs explicit
+        attention, like the attention tool."""
+        def run() -> str:
+            r = lab.flow(graph, prompt, target=target, cuts=cuts, passes=passes, effects=not cuts)
+            toks = [t["text"] for t in r["tokens"]]
+            name = lambda i: f"{toks[i]!r}@{i}"  # noqa: E731
+            arrow = lambda c, q, k: f"{r['calls'][c]['label']}: {name(q)} reads {name(k)}"  # noqa: E731
+            guess = lambda top: ", ".join(f"{t['text']!r} {_pct(t['prob'])}" for t in top[:5])  # noqa: E731
+            state = "trained" if r["trained"] else "UNTRAINED (random weights)"
+            lines = [f"flow, {state}, {len(toks)} tokens: " + " ".join(repr(t) for t in toks),
+                     f"prediction after {name(r['target'])}: {guess(r['before'])}"]
+            if r["note"]:
+                lines.append(r["note"])
+            if r["cuts"]:
+                lines.append("cut: " + "; ".join(arrow(*c) for c in r["cuts"]))
+                lines.append(f"prediction with {'it' if len(r['cuts']) == 1 else 'all of them'} cut: {guess(r['after'])}")
+                return "\n".join(lines)
+            few = sum(1 for c in r["calls"] for row in c["effect"] for v in row if v is not None and v >= 0.01)
+            lines.append(f"cut {r['measured']} arrows one at a time: {few} move at least 1% of the prediction")
+            for s in r["strongest"]:
+                lines.append(f"{arrow(s['call'], s['to'], s['from'])}: moves {_pct(s['effect'])} "
+                             f"(attention {_pct(s['attention'])}); cuts=[[{s['call']},{s['to']},{s['from']}]]")
+            return "\n".join(lines)
+
+        return await anyio.to_thread.run_sync(run)
+
+    @tool
+    async def kv_cache(prompt: str, new_tokens: int = 8, passes: dict[str, int] | None = None,
+                       graph: str | None = None) -> str:
+        """What a KV cache would hold while a language model continues prompt:
+        the keys and values each layer stores per token (each pass of a looped
+        block stores its own), its size as it grows, and the work it saves.
+        The app's own generate keeps no cache."""
+        def run() -> str:
+            r = lab.kv_cache(graph, prompt, new_tokens=new_tokens, passes=passes)
+            n, per, steps = r["columns"], r["values_per_token"], len(r["steps"])
+            size = lambda t: f"{t * per * 2 / 1024:,.1f} KB"  # noqa: E731
+            lines = [f"KV cache, {'trained' if r['trained'] else 'UNTRAINED (random weights)'}: {per:,} numbers per "
+                     f"token, over {len(r['calls'])} layer runs"]
+            if r["note"]:
+                lines.append(r["note"])
+            for c in r["calls"]:
+                shared = f" shared by {c['query_heads']} query heads" if c["kv_heads"] != c["query_heads"] else ""
+                lines.append(f"{c['label']}: {c['kv_heads']} key/value heads{shared} x ({c['key_dim']} + "
+                             f"{c['value_dim']}) = {c['values_per_token']:,} per token")
+            lines.append(f"size at 16 bits: {size(r['prompt_len'])} after the prompt ({r['prompt_len']} tokens), "
+                         f"{size(n)} at {n} tokens, {size(r['context'])} at the context of {r['context']}")
+            lines.append(f"tokens run through the model for {steps} new ones: {n} with a cache, "
+                         f"{sum(r['prompt_len'] + s for s in range(steps))} without")
+            lines.append("checked: the prompt's keys and values stayed the same while generating" if r["stable"] else
+                         f"WARNING: the prompt's keys and values changed by up to {r['drift']:.1%} while generating, "
+                         "so caching them would change the output")
+            lines.append("continuation: " + repr(r["text"]))
+            return "\n".join(lines)
+
+        return await anyio.to_thread.run_sync(run)
+
+    @tool
     async def evaluate(dataset: str | None = None, graph: str | None = None) -> str:
         """Check an image classifier on validation images: accuracy overall
         and per class, and which classes it mixes up (the confusion matrix).

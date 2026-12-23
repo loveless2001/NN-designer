@@ -2000,6 +2000,302 @@ pre.code {
   color: var(--text);
 }
 
+/* ---------- flow: what a prediction depends on, and the KV cache ---------- */
+.modal.full {
+  width: min(1180px, 96vw);
+  max-height: 92vh;
+}
+.flowview {
+  --kv: #6d28d9;
+  --kv-soft: #ede9fe;
+  --effect: #ea580c;
+  overflow-y: auto;
+  min-height: 0;
+}
+.flow-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px 12px;
+}
+.flow-bar .attn-prompt {
+  flex: 1 1 260px;
+  width: auto;
+}
+.flow-lead {
+  max-width: 88ch;
+  margin: 4px 0 10px;
+  line-height: 1.5;
+  color: #334155;
+}
+.flow-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 270px;
+  gap: 20px;
+}
+@media (max-width: 860px) {
+  .flow-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.flow-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 6px;
+}
+.flow-tools .seg {
+  margin-bottom: 0;
+}
+.flow-step {
+  min-width: 80px;
+  font-variant-numeric: tabular-nums;
+}
+.flow-canvas {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.flow-canvas svg {
+  display: block;
+}
+.flow-layer {
+  font-size: 11px;
+  fill: var(--muted);
+}
+.flow-token {
+  font-family: var(--mono);
+  font-size: 12px;
+  text-anchor: middle;
+  fill: var(--text);
+}
+.flow-token.new {
+  font-weight: 700;
+}
+.flow-residual line,
+.flow-residual path {
+  fill: none;
+  stroke: #94a3b8;
+  stroke-width: 1.5;
+}
+.flow-residual.dim {
+  opacity: 0.35;
+}
+.flow-attn {
+  fill: #fff;
+  stroke: #64748b;
+  stroke-width: 1.5;
+}
+.flow-kv {
+  fill: var(--kv);
+  stroke: #fff;
+  stroke-width: 2;
+}
+.flow-arrow path {
+  fill: none;
+  stroke-linecap: round;
+}
+.flow-arrow.effect path {
+  stroke: var(--effect);
+}
+.flow-arrow.attention path {
+  stroke: var(--kv);
+}
+.flow-arrow.cut path {
+  stroke: #475569;
+  stroke-width: 1.5;
+  stroke-dasharray: 3 4;
+}
+.flow-arrow.on path {
+  stroke: var(--text);
+  opacity: 1 !important;
+}
+.flow-arrow path.hit {
+  stroke: transparent;
+  stroke-width: 12;
+  stroke-dasharray: none;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+.flow-arrow.still {
+  pointer-events: none;
+}
+.flow-out {
+  cursor: pointer;
+}
+.flow-out.still {
+  cursor: default;
+}
+.flow-out rect {
+  fill: #fff;
+  stroke: var(--line);
+}
+.flow-out:hover rect {
+  stroke: var(--primary);
+}
+.flow-out.on rect {
+  fill: var(--primary-soft);
+  stroke: var(--primary);
+}
+.flow-out text {
+  font-family: var(--mono);
+  font-size: 12px;
+  text-anchor: middle;
+  fill: var(--muted);
+}
+.flow-out.on text {
+  font-weight: 700;
+  fill: var(--text);
+}
+.flow-cell text {
+  font-size: 9.5px;
+  font-weight: 600;
+  text-anchor: middle;
+  pointer-events: none;
+}
+.flow-cell.kept .kv {
+  fill: var(--kv-soft);
+  stroke: #a78bfa;
+}
+.flow-cell.kept text {
+  fill: #4c1d95;
+}
+.flow-cell.fresh .kv {
+  fill: var(--kv);
+}
+.flow-cell.fresh text {
+  fill: #fff;
+}
+.flow-cell.empty .kv {
+  fill: transparent;
+  stroke: #cbd5e1;
+  stroke-dasharray: 2 2;
+}
+.flow-info {
+  min-height: 38px;
+  margin: 8px 0 4px;
+  line-height: 1.5;
+}
+.flowview code {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: #f1f5f9;
+}
+.flow-side h4 {
+  margin: 14px 0 6px;
+}
+.flow-side h4:first-child {
+  margin-top: 0;
+}
+.flow-side h4 code {
+  text-transform: none;
+}
+.flow-pred {
+  margin-bottom: 8px;
+}
+.flow-pred-row,
+.flow-work {
+  display: grid;
+  grid-template-columns: 44px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 12px;
+}
+.flow-work {
+  grid-template-columns: 84px 1fr auto;
+}
+.flow-pred-row .sm-val {
+  min-width: 44px;
+  text-align: right;
+}
+.flow-pred-row .sm-val b {
+  display: block;
+}
+.flow-pred-bars {
+  display: grid;
+  gap: 2px;
+}
+.flow-pred-bars i {
+  min-width: 1px;
+  height: 7px;
+  border-radius: 0 4px 4px 0;
+}
+.flowview .before {
+  background: #94a3b8;
+}
+.flowview .after {
+  background: var(--effect);
+}
+.flowview i.fresh {
+  background: var(--kv);
+}
+.flowview i.kept {
+  border: 1px solid #a78bfa;
+  background: var(--kv-soft);
+}
+.flowview i.empty {
+  border: 1px dashed #94a3b8;
+}
+.flow-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.flow-key span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.flow-key i {
+  width: 12px;
+  height: 8px;
+  border-radius: 2px;
+}
+.flow-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.flow-list button {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: none;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.flow-list button:hover {
+  border-color: var(--line-strong);
+}
+.flow-list button.on {
+  border: 1px dashed #475569;
+  background: #f8fafc;
+}
+.flow-list small {
+  display: block;
+  color: var(--muted);
+}
+.flow-list b {
+  font-variant-numeric: tabular-nums;
+}
+.flow-big {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
 /* routing map (mixture of experts) */
 .rt-chosen {
   fill: none;

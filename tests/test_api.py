@@ -85,6 +85,12 @@ def test_client_edits_trains_and_reads_back(tmp_path):
     assert att["weights"].shape == (1, 2, 6, 6)
     assert torch.allclose(att["weights"].sum(-1), torch.ones(1, 2, 6), atol=1e-3)
 
+    fl = lm.flow("37+45=", cuts=[[0, 5, 3]])
+    assert fl["pieces"] == list("37+45=") and fl["effect"].shape == fl["attention"].shape == (1, 6, 6)
+    assert torch.equal(torch.isnan(fl["effect"][0]), torch.ones(6, 6).triu().bool())  # a token reads only earlier ones
+    assert fl["effect"][0, 5, :5].min() >= 0 and fl["after"]
+    assert lm.kv_cache("37+45=", new_tokens=3)["columns"] == 8
+
     # Designs travel both ways
     opened = app.open(nd.template("mlp", hidden=[16]), name="from-python")
     assert opened.id == "from-python" and opened.params == 784 * 16 + 16 + 16 * 10 + 10

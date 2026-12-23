@@ -166,6 +166,17 @@ def add_web_routes(mcp: Any, ws: Workspace, host: str, port: int) -> None:
                            str(body.get("prompt") or ""), int(body.get("max_tokens") or 48),
                            passes=body.get("passes") or None)
 
+    @route("/api/graphs/{doc_id}/flow", "POST")
+    def flow(params, body):
+        return lab.flow(params["doc_id"], str(body.get("prompt") or ""), target=body.get("target"),
+                        cuts=body.get("cuts") or None, effects=body.get("effects") is not False,
+                        max_tokens=int(body.get("max_tokens") or 24), passes=body.get("passes") or None)
+
+    @route("/api/graphs/{doc_id}/kv_cache", "POST")
+    def kv_cache(params, body):
+        return lab.kv_cache(params["doc_id"], str(body.get("prompt") or ""),
+                            new_tokens=int(body.get("new_tokens") or 8), passes=body.get("passes") or None)
+
     @route("/api/graphs/{doc_id}/stack")
     def stack(params, body):
         return lab.stack(params["doc_id"])

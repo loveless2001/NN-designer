@@ -20,7 +20,7 @@ export function Activity({ log }: { log: LogEntry[] }) {
   );
 }
 
-export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean | "full" }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
@@ -28,7 +28,7 @@ export function Modal({ title, onClose, children, wide }: { title: string; onClo
   }, [onClose]);
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className={`modal ${wide ? "wide" : ""}`} onMouseDown={(e) => e.stopPropagation()}>
+      <div className={`modal ${wide ? "wide" : ""} ${wide === "full" ? "full" : ""}`} onMouseDown={(e) => e.stopPropagation()}>
         <header>
           <h3>{title}</h3>
           <button className="icon-btn" onClick={onClose} aria-label="Close">

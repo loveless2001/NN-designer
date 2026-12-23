@@ -14,6 +14,7 @@ import type {
   WeightsInfo,
 } from "../types";
 import type { Stage } from "./StageNode";
+import { FlowButton } from "./Flow";
 import { Modal } from "./Panels";
 import { changedPasses, LoopPasses, type Passes } from "./LoopPasses";
 import { AccuracyChart, DataPanel, ImageDatasetSelect, PredictPanel } from "./Vision";
@@ -110,6 +111,10 @@ export function StackSummary({ stack, run, onOpen }: { stack: StackInfo; run: Ru
           <b>Generate</b>
           <span>sample text, see the softmax</span>
         </button>
+        <FlowButton stack={stack}>
+          <b>Flow · KV cache</b>
+          <span>what a prediction depends on</span>
+        </FlowButton>
       </div>
     </section>
   );
@@ -835,6 +840,9 @@ function GeneratePanel({ doc, stack, onError }: Parameters<typeof StackPanel>[0]
       <button className="btn primary wide" disabled={busy} onClick={go}>
         {busy ? "Generating…" : "Generate"}
       </button>
+      <FlowButton stack={stack} prompt={prompt} className="btn wide">
+        See how this prompt flows · KV cache
+      </FlowButton>
 
       {result && (
         <>
